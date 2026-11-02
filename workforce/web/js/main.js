@@ -1,5 +1,5 @@
 // Boot: sign in, route between pages, keep the state fresh from the live event stream, and handle every action.
-import { api, ApiError, setCsrf, setUnauthorizedHandler, subscribe } from './api.js';
+import { api, ApiError, setCsrf, setUnauthorizedHandler, subscribe, sendFile } from './api.js';
 import { createWorld } from './world.js';
 import { hydrateIcons } from './icons.js';
 import * as pages from './pages.js';
@@ -47,6 +47,8 @@ ctx.report = (id) => cached(`report:${id}`, `/api/reports/${encodeURIComponent(i
 ctx.health = () => cached('health', '/api/workforce/health');
 ctx.notifications = () => cached('notifications', '/api/notifications', (d) => d.notifications);
 ctx.usage = () => cached('usage', '/api/usage');
+ctx.dataDesk = () => cached('dataDesk', '/api/data', (d) => d.datasets);
+ctx.setAside = () => cached('setAside', '/api/data/quarantine');
 ctx.controls = () => cached('controls', '/api/controls');
 ctx.team = () => cached('team', '/api/team');
 ctx.aiSettings = () => cached('models', '/api/ai/settings');
@@ -343,7 +345,18 @@ $('#content').addEventListener('submit', (e) => {
   document.activeElement.blur();
   schedule();
 });
-$('#content').addEventListener('change', (e) => {
+$('#content').addEventListener('change', async (e) => {
+  if (e.target.dataset && e.target.dataset.uploadFor && e.target.files.length) {
+    const input = e.target, dataset = input.dataset.uploadFor, file = input.files[0], kind = input.dataset.kind;
+    try {
+      const r = await sendFile(`/api/data/${encodeURIComponent(dataset)}/${kind}?filename=${encodeURIComponent(file.name)}`, file);
+      toast(kind === 'document' ? `Read ${r.rows} rows. Check them below before they count.` : `${file.name} received. It is read within a minute.`);
+      cache.delete('setAside'); cache.delete('dataDesk');
+    } catch (err) { toast(err.message, true); }
+    input.value = '';
+    schedule(true);
+    return;
+  }
   const tier = e.target.dataset && e.target.dataset.provTier;
   if (!tier) return;  // a different AI company: offer its model names and clear the old one
   $(`#models_${tier}`).innerHTML = (pages.SUGGESTED[e.target.value] || []).map((m) => `<option value="${m}">`).join('');
@@ -427,6 +440,15 @@ document.addEventListener('click', async (e) => {
     catch (err) { ctx.aiTest = { ...ctx.aiTest, [tier]: { ok: false, message: err.message } }; }
     cache.delete('usage'); schedule();
     return;
+  }
+  if (d.qFix || d.qConfirm) {
+    const id = d.qFix || d.qConfirm, values = {};
+    document.querySelectorAll(`[data-q-field="${id}"]`).forEach((el) => { if (el.value !== el.dataset.was) values[el.dataset.col] = el.value; });
+    return post(`/api/data/quarantine/${id}/correct`, { values }, { scope: `q${id}`, done: d.qConfirm ? 'Confirmed. It now counts.' : 'Corrected. It now counts.', after: () => { cache.delete('setAside'); cache.delete('dataDesk'); } });
+  }
+  if (d.qDismiss) {
+    const reason = ($(`#qReason${d.qDismiss}`) || {}).value || '';
+    return post(`/api/data/quarantine/${d.qDismiss}/dismiss`, { reason }, { scope: `q${d.qDismiss}`, done: 'Dismissed.', after: () => { cache.delete('setAside'); cache.delete('dataDesk'); } });
   }
   if (d.genReport) {
     t.disabled = true;

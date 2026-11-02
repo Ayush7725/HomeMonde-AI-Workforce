@@ -625,7 +625,7 @@ export function dataPage(ctx) {
 function dataDeskCards(ctx) {
   const sets = ctx.dataDesk(), rows = ctx.setAside();
   if (!sets || !rows) return loading;
-  const status = (d) => (d.freshness === 'CURRENT' ? '<span class="pill green">Current</span>' : d.last_status === 'NEVER' ? '<span class="pill">Waiting for data</span>' : '<span class="pill amber">Out of date</span>');
+  const status = (d) => (d.freshness === 'CURRENT' ? '<span class="pill p-green">Current</span>' : d.last_status === 'NEVER' ? '<span class="pill p-grey">Waiting for data</span>' : '<span class="pill p-amber">Out of date</span>');
   const action = (d) => (d.uploadable ? `<label class="btn sm">Upload<input type="file" hidden data-upload-for="${esc(d.dataset)}" data-kind="upload"></label>`
     : d.documents ? `<label class="btn sm">Upload document<input type="file" hidden accept=".pdf,.docx,.xlsx,.png,.jpg,.jpeg,.tif,.tiff" data-upload-for="${esc(d.dataset)}" data-kind="document"></label>` : '');
   const table = card('Your data', `<div class="table-wrap"><table class="table"><thead><tr><th>Data</th><th>Status</th><th class="num">Rows in use</th><th class="num">Set aside</th><th>Who fixes it</th><th></th></tr></thead><tbody>${sets.map((d) =>
@@ -636,10 +636,10 @@ function dataDeskCards(ctx) {
     const cols = Object.keys(q.values).filter((c) => q.fields.includes(c));
     return `<li style="display:block"><div><b>${esc(q.label)}</b> <span class="muted">${doc ? `from ${esc(q.file || 'a document')}${q.page ? `, page ${esc(q.page)}` : ''}` : `row ${esc(q.row)}`}</span></div>
       <div class="note" style="margin:4px 0 8px">${esc(q.reason)}</div>
-      <div style="display:flex;flex-wrap:wrap;gap:8px">${cols.map((c) => `<label class="field" style="margin:0;min-width:130px">${esc(c)}<input class="input" data-q-field="${q.id}" data-col="${esc(c)}" data-was="${esc(q.values[c] ?? '')}" value="${esc(q.values[c] ?? '')}"></label>`).join('')}</div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px">${cols.map((c) => `<label class="field" style="margin:0;min-width:130px">${esc(c)}<input type="text" data-q-field="${q.id}" data-col="${esc(c)}" data-was="${esc(q.values[c] ?? '')}" value="${esc(q.values[c] ?? '')}"></label>`).join('')}</div>
       ${errorNote(ctx, `q${q.id}`)}
       <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;align-items:center">${doc ? `<button class="btn go sm" data-q-confirm="${q.id}">Confirm</button>` : `<button class="btn go sm" data-q-fix="${q.id}">Save correction</button>`}
-      <input class="input" id="qReason${q.id}" placeholder="Why dismiss it?" style="max-width:220px"><button class="btn sm" data-q-dismiss="${q.id}">Dismiss</button></div></li>`;
+      <input type="text" id="qReason${q.id}" placeholder="Why dismiss it?" style="max-width:220px"><button class="btn sm" data-q-dismiss="${q.id}">Dismiss</button></div></li>`;
   };
   const list = card('Waiting for a person', rows.rows.length ? `<ul class="rows">${rows.rows.slice(0, 50).map(item).join('')}</ul>` : '<div class="empty">Nothing waiting. Every row read so far is either in use or dealt with.</div>',
     { count: rows.total, foot: rows.total > 50 ? `<span>Showing the 50 newest of ${Number(rows.total).toLocaleString('en-IN')}.</span>` : '<span>A correction is kept apart from the original row and applied again if the same row arrives again.</span>' });

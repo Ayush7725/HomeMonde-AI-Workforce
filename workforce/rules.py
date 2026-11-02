@@ -154,7 +154,7 @@ def _report_gaps(db: Session, cfg: TenantConfig, rule: RuleConfig, dim, unreport
 def _pack(cfg: TenantConfig, rule: RuleConfig, engine: MetricEngine, dim, group) -> dict:
     """The evidence pack: the rule's metrics for one group, computed before any AI runs."""
     pack = {}
-    for m in dict.fromkeys([*expr.names(rule.when), *rule.metrics]):
+    for m in dict.fromkeys([*expr.names(rule.when), *rule.metrics, *rule.optional_metrics]):
         mc = cfg.metrics[m]
         pack[m] = {"label": mc.label, "value": engine.for_group(m, dim, group), "unit": mc.unit, "version": mc.version}
     return pack

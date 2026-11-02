@@ -448,6 +448,8 @@ class RuleConfig(Strict):
     duplicate: DuplicateCheck | None = None
     reconcile: ReconcileCheck | None = None
     material_plan: MaterialPlan | None = None
+    # Shown with the alert when known, but the rule does not wait for their data (e.g. the rupee value of dead stock).
+    optional_metrics: list[str] = []
     work_type: str = Field(pattern=r"^[A-Z][A-Z0-9_]{1,40}$")
     employee: str
     priority: Priority = "MEDIUM"
@@ -813,7 +815,7 @@ class TenantConfig(Strict):
             if r.employee not in self.employees:
                 errs.append(f"rule {r.id}: unknown employee {r.employee}")
             if r.kind == "threshold":
-                bad = (expr.names(r.when) | set(r.metrics)) - set(self.metrics)
+                bad = (expr.names(r.when) | set(r.metrics) | set(r.optional_metrics)) - set(self.metrics)
                 if bad:
                     errs.append(f"rule {r.id}: unknown metrics {sorted(bad)}")
                 dims = (r.for_each or "").split(",") if r.for_each else []

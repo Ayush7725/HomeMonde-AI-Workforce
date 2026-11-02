@@ -1,3 +1,4 @@
+import contextvars
 import hashlib
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -58,6 +59,52 @@ def _make_engine(url: str):
 
         return eng
     return create_engine(url, pool_pre_ping=True, pool_size=10, max_overflow=10)
+
+
+# ---------------------------------------------------------------- row-level security
+# With WORKFORCE_RLS on, every transaction declares whose rows it may see, and Postgres enforces it for the application
+# role: a query that forgets its tenant filter finds nothing of anyone else's. Work that is not on behalf of one company
+# (sign-in, the worker's queue across companies) runs in the "system" scope. This guards against mistakes in our own
+# queries; the application runs no SQL written by users, so it is not offered as a defence against injection.
+_scope: contextvars.ContextVar[str | None] = contextvars.ContextVar("workforce_tenant_scope", default=None)
+SYSTEM_SCOPE = "system"
+
+
+@contextmanager
+def tenant_scope(slug: str):
+    token = _scope.set(slug)
+    try:
+        yield
+    finally:
+        _scope.reset(token)
+
+
+def set_scope(slug: str | None):
+    return _scope.set(slug)
+
+
+@event.listens_for(Session, "after_begin")
+def _declare_scope(session, _transaction, connection):
+    if connection.dialect.name == "postgresql" and get_settings().rls:
+        connection.execute(text("SELECT set_config('app.scope', :s, true)"), {"s": _scope.get() or SYSTEM_SCOPE})
+
+
+def apply_rls(conn) -> list[str]:
+    """Turn row-level security on for every table holding company rows. It does not affect the table's owner or a
+    superuser, so it is safe on a running system; it starts to bind once the application connects as its own role."""
+    from sqlalchemy import inspect
+    if conn.dialect.name != "postgresql":
+        return []
+    done = []
+    insp = inspect(conn)
+    for table in insp.get_table_names():
+        if any(c["name"] == "tenant_id" for c in insp.get_columns(table)):
+            conn.execute(text(f'ALTER TABLE "{table}" ENABLE ROW LEVEL SECURITY'))
+            conn.execute(text(f'DROP POLICY IF EXISTS tenant_scope ON "{table}"'))
+            conn.execute(text(f"""CREATE POLICY tenant_scope ON "{table}"
+                USING (current_setting('app.scope', true) = 'system' OR tenant_id = current_setting('app.scope', true))"""))
+            done.append(table)
+    return done
 
 
 def configure(url: str | None = None) -> None:

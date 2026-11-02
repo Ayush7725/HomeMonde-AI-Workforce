@@ -77,6 +77,27 @@ def _sync_all(cfg):
                 break
 
 
+def _voucher_names(data_dir) -> dict:
+    """The answer key names invoice alerts by AP voucher; the platform by supplier invoice number. Same invoice."""
+    import csv
+    with (data_dir / "main" / "supplier_invoices.csv").open(newline="", encoding="utf-8-sig") as f:
+        return {r["voucher_id"].strip(): r["invoice_number"].strip() for r in csv.DictReader(f)}
+
+
+def _translated(key: dict, names: dict) -> dict:
+    def tr(k: str) -> str:
+        kind, _, group = k.partition(":")
+        return f"{kind}:{names.get(group, group)}" if kind == "INVOICE_MISMATCH" else k
+    out = dict(key)
+    out["expected_work_items"] = [{**i, "group": names.get(i["group"], i["group"])} if i["type"] == "INVOICE_MISMATCH" else i for i in key["expected_work_items"]]
+    out["must_not_fire"] = [{**i, "group": names.get(i["group"], i["group"])} if i["type"] == "INVOICE_MISMATCH" else i for i in key["must_not_fire"]]
+    f = dict(key["followup_expected"])
+    for name in ("close", "stay_open", "new", "not_re_evaluated_stay_open"):
+        f[name] = [tr(x) for x in f.get(name, [])]
+    out["followup_expected"] = f
+    return out
+
+
 def score_day1(s, key: dict) -> dict:
     expected = {f"{i['type']}:{i['group']}" for i in key["expected_work_items"] if i["type"] != "DATA_ISSUE"}
     traps = {f"{i['type']}:{i['group']}" for i in key["must_not_fire"]}
@@ -100,7 +121,7 @@ def score_day2(s, key: dict) -> dict:
 
 def run(data_dir: Path, database_url: str | None = None) -> dict:
     from datetime import timedelta
-    key = json.loads((data_dir / "answer_key.json").read_text())
+    key = _translated(json.loads((data_dir / "answer_key.json").read_text()), _voucher_names(data_dir))
     work = Path(tempfile.mkdtemp(prefix="workforce-stress-"))
     exports = work / "exports"
     shutil.copytree(data_dir / "main", exports)

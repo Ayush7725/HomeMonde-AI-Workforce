@@ -66,6 +66,30 @@ class Ctx:
         return any(self.can_see_approval(a) for a in aps)
 
 
+class TenantScope:
+    """With row-level security on, each signed-in request runs in its company's scope for everything it does."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        token = Request(scope).cookies.get(COOKIE)
+        slug = None
+        if token:
+            def lookup():
+                with db.session() as s:
+                    found = security.resolve(s, token)
+                    return found[0].tenant_id if found else None
+            slug = await run_in_threadpool(lookup)
+        mark = db.set_scope(slug)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            db._scope.reset(mark)
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
 
@@ -76,6 +100,8 @@ def create_app() -> FastAPI:
         yield
 
     app = FastAPI(title="AI Workforce", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    if settings.rls:
+        app.add_middleware(TenantScope)
 
     @app.exception_handler(OperationalError)
     async def _database_unavailable(_request: Request, exc: OperationalError):

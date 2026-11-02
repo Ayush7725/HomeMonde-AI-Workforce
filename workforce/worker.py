@@ -81,6 +81,10 @@ class Worker:
                 log.exception("tenant %s: housekeeping failed; retrying next loop", slug)
 
     def _maintain_tenant(self, slug: str, cfg: tenancy.TenantConfig):
+        with db.tenant_scope(slug):
+            self._maintain_scoped(slug, cfg)
+
+    def _maintain_scoped(self, slug: str, cfg: tenancy.TenantConfig):
         synced = False
         with db.session() as s:
             due = data.sources_due(s, cfg)
@@ -145,6 +149,10 @@ class Worker:
             self.pool.submit(self._process, *claimed)
 
     def _process(self, tenant_id: str, work_id: str):
+        with db.tenant_scope(tenant_id):
+            self._process_scoped(tenant_id, work_id)
+
+    def _process_scoped(self, tenant_id: str, work_id: str):
         try:
             with db.session() as s:
                 item = s.get(WorkItem, (tenant_id, work_id))

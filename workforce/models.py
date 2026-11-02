@@ -339,6 +339,79 @@ class ProviderKey(Base):
     set_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class Delivery(Base):
+    """One brief to one recipient on one channel. The row is the promise that it is sent at most once: it exists before
+    any send, and a restart picks up from what it says. recipient is masked; recipient_key is an HMAC, so the real
+    address or phone number is only ever in the tenant's configuration."""
+    __tablename__ = "deliveries"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"))
+    report_id: Mapped[str] = mapped_column(String(40))
+    channel: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(16))  # email | whatsapp | webhook
+    recipient_key: Mapped[str] = mapped_column(String(64))
+    recipient: Mapped[str] = mapped_column(String(254))
+    status: Mapped[str] = mapped_column(String(20), default="PENDING")  # PENDING | SENDING | SENT | FAILED | UNCONFIRMED
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    attempted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    external_ref: Mapped[str] = mapped_column(String(200), default="")
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    __table_args__ = (UniqueConstraint("tenant_id", "report_id", "channel", "recipient_key", name="uq_delivery"),
+                      ForeignKeyConstraint(["tenant_id", "report_id"], ["reports.tenant_id", "reports.id"]),
+                      Index("ix_delivery_tenant_status", "tenant_id", "status"))
+
+
+class ClickupTask(Base):
+    """A task made in ClickUp for a decision: by a clickup action (purpose action) or as the follow-up to any approved
+    decision (purpose follow_up). The row records each attempt before ClickUp is called, so a retry after a crash
+    looks for the task it may already have made instead of making a second one."""
+    __tablename__ = "clickup_tasks"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"))
+    idempotency_key: Mapped[str] = mapped_column(String(120), unique=True)
+    purpose: Mapped[str] = mapped_column(String(16))  # action | follow_up
+    work_id: Mapped[str] = mapped_column(String(40))
+    approval_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    action_record_id: Mapped[int | None] = mapped_column(ForeignKey("actions.id"), nullable=True)
+    list_id: Mapped[str] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(20), default="PENDING")  # PENDING | CREATING | CREATED | FAILED
+    task_id: Mapped[str] = mapped_column(String(64), default="")
+    url: Mapped[str] = mapped_column(String(300), default="")
+    status: Mapped[str] = mapped_column(String(64), default="")  # the task's status name in ClickUp
+    status_type: Mapped[str] = mapped_column(String(20), default="")  # open | custom | done | closed | deleted
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    attempted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    polled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    __table_args__ = (ForeignKeyConstraint(["tenant_id", "work_id"], ["work_items.tenant_id", "work_items.id"]),
+                      ForeignKeyConstraint(["tenant_id", "approval_id"], ["approvals.tenant_id", "approvals.id"]),
+                      Index("ix_clickup_tenant_state", "tenant_id", "state"),
+                      Index("ix_clickup_tenant_approval", "tenant_id", "approval_id"))
+
+
+class DecisionOutcome(Base):
+    """Did an approved decision fix what it was for? WORKED: the alert's condition cleared after the decision.
+    DID_NOT_WORK: still there when the window ended. NOT_YET: inside the window. UNKNOWN: it cannot be checked."""
+    __tablename__ = "decision_outcomes"
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), primary_key=True)
+    approval_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    work_id: Mapped[str] = mapped_column(String(40))
+    status: Mapped[str] = mapped_column(String(16))  # NOT_YET | WORKED | DID_NOT_WORK | UNKNOWN
+    basis: Mapped[str] = mapped_column(Text, default="")
+    clickup_status: Mapped[str] = mapped_column(String(64), default="")
+    clickup_closed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    checked_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    __table_args__ = (ForeignKeyConstraint(["tenant_id", "approval_id"], ["approvals.tenant_id", "approvals.id"]),
+                      Index("ix_decision_outcome_status", "tenant_id", "status"))
+
+
 class Heartbeat(Base):
     """Liveness of background processes (one row per worker), so health checks can tell a stalled worker from an idle one."""
     __tablename__ = "heartbeats"

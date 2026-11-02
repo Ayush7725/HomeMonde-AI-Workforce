@@ -15,10 +15,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import OperationalError
 
-from . import actions, ai_settings, data, db, events, expr, health, home, quality, reports, runtime, security, tenancy, work
+from . import actions, ai_settings, clickup, data, db, delivery, events, expr, health, home, quality, reports, runtime, security, tenancy, work
 from .db import utcnow
 from .llm import LLM, route_label
-from .models import ActionRecord, Approval, Event, Evidence, EvalResult, FindingReview, LlmUsage, Notification, Record, Report, SourceState, User, UserSession, WorkItem
+from .models import ActionRecord, Approval, DecisionOutcome, Event, Evidence, EvalResult, FindingReview, LlmUsage, Notification, Record, Report, SourceState, User, UserSession, WorkItem
 from .settings import get_settings
 
 log = logging.getLogger("workforce.api")
@@ -316,6 +316,24 @@ def create_app() -> FastAPI:
                 actions.retry_action(s, c.cfg, approval_id, s.get(User, c.user.id))
             except actions.DecisionError as e:
                 raise HTTPException(e.status, str(e)) from None
+            return {"ok": True}
+
+    @app.get("/api/decisions")
+    def decisions(c: Ctx = Depends(current)):
+        """Recent decisions people made, with what became of them."""
+        with db.session() as s:
+            rows = s.execute(select(Approval).where(Approval.tenant_id == c.cfg.id, Approval.decided_at.isnot(None))
+                             .order_by(Approval.decided_at.desc()).limit(100)).scalars().all()
+            return {"decisions": [_approval_json(c.cfg, a, s) for a in rows if c.can_see_approval(a)]}
+
+    @app.post("/api/approvals/{approval_id}/follow-up/retry")
+    def retry_follow_up(approval_id: str, c: Ctx = Depends(current)):
+        with db.session() as s:
+            _visible_approval(s, c, approval_id)
+            try:
+                clickup.retry_follow_up(s, c.cfg, approval_id, s.get(User, c.user.id))
+            except ValueError as e:
+                raise HTTPException(409, str(e)) from None
             return {"ok": True}
 
     # ------------------------------------------------------------------ management questions
@@ -684,8 +702,22 @@ def create_app() -> FastAPI:
             if not c.is_owner:  # the overview and AI spend can mention areas a manager does not cover
                 content.pop("overview", None)
                 content.pop("ai_usage", None)
+            else:  # where this brief went outside the app, recipients masked
+                content["deliveries"] = delivery.for_report(s, c.cfg, r.id)
             return {"id": r.id, "kind": r.kind, "date": r.local_date.isoformat(), "period_start": _iso(r.period_start),
                     "period_end": _iso(r.period_end), "created_at": _iso(r.created_at), **content}
+
+    @app.post("/api/deliveries/{delivery_id}/resend")
+    def resend_delivery(delivery_id: int, c: Ctx = Depends(current)):
+        _owner(c)
+        with db.session() as s:
+            try:
+                delivery.resend(s, c.cfg, delivery_id, s.get(User, c.user.id))
+            except LookupError:
+                raise HTTPException(404, "delivery not found") from None
+            except ValueError as e:
+                raise HTTPException(409, str(e)) from None
+            return {"ok": True}
 
     class ReportRequest(BaseModel):
         kind: str = Field(pattern="^(daily|weekly|monthly)$")
@@ -845,7 +877,17 @@ def _approval_json(cfg, a: Approval, s) -> dict:
             "level": act.level if act else None, "approvers": [ap.model_dump() for ap in act.approvers] if act else [],
             "params": a.params, "final_params": a.final_params, "amount": a.amount, "title": a.title, "rationale": a.rationale,
             "status": a.status, "round": a.round, "requested_at": _iso(a.requested_at), "decided_at": _iso(a.decided_at),
-            "reason": a.reason, "assigned_to": a.assigned_to, "assigned_to_name": assignee.name if assignee else None}
+            "reason": a.reason, "assigned_to": a.assigned_to, "assigned_to_name": assignee.name if assignee else None,
+            **_follow_through_json(cfg, a, s)}
+
+
+def _follow_through_json(cfg, a: Approval, s) -> dict:
+    """What became of an approved decision: its ClickUp task (live status) and whether the alert behind it cleared."""
+    outcome = s.get(DecisionOutcome, (cfg.id, a.id))
+    return {"follow_up": clickup.for_approval(s, cfg, a.id),
+            "decision_outcome": {"status": outcome.status, "basis": outcome.basis, "checked_at": _iso(outcome.checked_at),
+                                 "settled_at": _iso(outcome.settled_at), "clickup_status": outcome.clickup_status or None,
+                                 "clickup_closed_at": _iso(outcome.clickup_closed_at)} if outcome else None}
 
 
 def _area_data(cfg) -> dict[str, list[str]]:

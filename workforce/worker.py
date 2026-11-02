@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from sqlalchemy.exc import OperationalError
 
-from . import actions, data, db, health, notify, quality, reports, rules, runtime, tenancy, work
+from . import actions, clickup, data, db, delivery, health, notify, quality, reports, rules, runtime, tenancy, work
 from .models import WorkItem
 from .settings import get_settings
 
@@ -95,12 +95,15 @@ class Worker:
             if n:
                 log.info("tenant %s: %d new work items", slug, n)
         notify.deliver_pending(cfg)
+        self._isolated(slug, delivery.deliver_pending, cfg)
+        self._isolated(slug, clickup.push_pending, cfg)
         if time.monotonic() - self.last_housekeeping.get(slug, -HOUSEKEEPING_INTERVAL) >= HOUSEKEEPING_INTERVAL:
             self.last_housekeeping[slug] = time.monotonic()
             with db.session() as s:
                 n = actions.expire_stale(s, cfg) + actions.fail_unconfirmed(s, cfg)
             if n:
                 log.info("tenant %s: %d expired decisions or unconfirmed actions closed", slug, n)
+            self._isolated(slug, clickup.poll, cfg)  # throttled per task, by poll_minutes
             with db.session() as s:
                 quality.check_outcomes(s, cfg)
             with db.session() as s:
@@ -115,6 +118,17 @@ class Worker:
                 with db.session() as s:
                     reports.generate(s, cfg, kind)
                 log.info("tenant %s: %s report generated", slug, kind)
+
+    @staticmethod
+    def _isolated(slug: str, job, cfg: tenancy.TenantConfig):
+        """Trouble reaching an outside service must not stop reports, rules or outcome checks. A database outage still
+        goes up to the main loop, which waits for it."""
+        try:
+            job(cfg)
+        except OperationalError:
+            raise
+        except Exception:
+            log.exception("tenant %s: %s failed; retrying next loop", slug, job.__module__)
 
     def dispatch(self):
         while self.slots.acquire(blocking=False):

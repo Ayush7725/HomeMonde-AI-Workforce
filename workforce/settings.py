@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     ai_enabled: bool = True
     # Encrypts model API keys that owners enter in the panel. Without it, keys can only come from the environment.
     secret_key: str = ""
+    # Base URL people open the app at, used for links in delivered briefs and ClickUp tasks (no trailing path).
+    public_url: str = ""
 
     @property
     def tenant_slugs(self) -> list[str]:

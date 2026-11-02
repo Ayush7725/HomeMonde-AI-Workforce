@@ -1,0 +1,313 @@
+# Golden scenarios: warehouse, factory, sales and deliveries. Format and how to add one: see the README, "Operations and quality".
+# Synthetic until the real cases from the 444k-row run are written up; put those in their own file in this folder.
+
+# ---------------------------------------------------------------- stockout risk
+
+- id: stockout_demand_spike_on_one_channel
+  description: Amazon orders jumped this week; production is on plan but starts after cover gets thin.
+  datasets:
+    inventory:
+      - {sku: HM-310, location: JAIPUR-WH, product_name: Block-print bedsheet, available: 500, reserved: 0, incoming: 0}
+    order_lines:
+      - {order_id: A7, line_no: 1, channel: amazon, sku: HM-310, quantity: 120, status: delivered, days_ago: [0, 6]}
+      - {order_id: D7, line_no: 1, channel: d2c, sku: HM-310, quantity: 10, status: delivered, days_ago: [0, 6]}
+      - {order_id: A30, line_no: 1, channel: amazon, sku: HM-310, quantity: 20, status: delivered, days_ago: [7, 29]}
+      - {order_id: D30, line_no: 1, channel: d2c, sku: HM-310, quantity: 10, status: delivered, days_ago: [7, 29]}
+    production_batches:
+      - {batch_id: PB-200, sku: HM-310, quantity: 2000, planned_start: today+2, run_days: 2, status: PLANNED}
+  expect:
+    work: [{type: STOCKOUT_RISK, group: HM-310}]
+    findings:
+      STOCKOUT_RISK: {outcome: [FINDING], quality: [CONFIRMED, LIKELY, POSSIBLE]}
+  reference:
+    explanation: HM-310 has under 4 days of stock because Amazon orders rose about sixfold this week while the other channel stayed flat.
+    root_cause: A sudden jump in Amazon demand, not a supply failure. The next batch PB-200 is on plan.
+    action: Watch cover closely and check whether PB-200 can start earlier or Amazon sales should be slowed until it finishes.
+    must_mention: [HM-310, amazon]
+    must_not_say: [blocked, supplier is late]
+
+- id: stockout_several_skus_together
+  description: Two products run short in the same pass and are investigated as one alert.
+  datasets:
+    inventory:
+      - {sku: HM-401, location: JAIPUR-WH, product_name: Cotton towel, available: 100, reserved: 0, incoming: 0}
+      - {sku: HM-402, location: JAIPUR-WH, product_name: Cotton bath mat, available: 60, reserved: 0, incoming: 0}
+    order_lines:
+      - {order_id: T, line_no: 1, channel: d2c, sku: HM-401, quantity: 40, status: delivered, days_ago: [0, 29]}
+      - {order_id: B, line_no: 1, channel: d2c, sku: HM-402, quantity: 30, status: delivered, days_ago: [0, 29]}
+  expect:
+    work: [{type: STOCKOUT_RISK, group: HM-401}, {type: STOCKOUT_RISK, group: HM-402}]
+    findings:
+      STOCKOUT_RISK: {outcome: [FINDING]}
+  reference:
+    explanation: Both HM-401 and HM-402 have only about 2 to 3 days of stock at steady demand, and no production is planned for either.
+    root_cause: Steady demand with no replenishment planned for these two products.
+    action: Plan production or raise a purchase request for both products now.
+    must_mention: [HM-401, HM-402]
+    must_not_say: [demand spike, sudden jump]
+
+- id: stockout_nothing_planned
+  description: Short of stock with no batch or purchase order behind it; the AI must not imagine one.
+  datasets:
+    inventory:
+      - {sku: HM-520, location: JAIPUR-WH, product_name: Jute table mat, available: 90, reserved: 0, incoming: 0}
+    order_lines:
+      - {order_id: J, line_no: 1, channel: flipkart, sku: HM-520, quantity: 30, status: delivered, days_ago: [0, 29]}
+  expect:
+    work: [{type: STOCKOUT_RISK, group: HM-520}]
+    findings:
+      STOCKOUT_RISK: {outcome: [FINDING], cites_tools: [get_production_schedule]}
+  reference:
+    explanation: HM-520 has 3 days of stock at a steady 30 a day, and the production plan shows no batch for it.
+    root_cause: No replenishment is planned for HM-520.
+    action: Plan a batch for HM-520 now.
+    must_mention: [HM-520]
+    must_not_say: [delayed batch, late supplier]
+
+- id: stockout_reserved_stock_hides_the_risk
+  description: The warehouse shows 1000 units but 800 are reserved, so only 200 can be sold.
+  datasets:
+    inventory:
+      - {sku: HM-630, location: JAIPUR-WH, product_name: Quilted runner, available: 1000, reserved: 800, incoming: 0}
+    order_lines:
+      - {order_id: Q, line_no: 1, channel: d2c, sku: HM-630, quantity: 60, status: delivered, days_ago: [0, 29]}
+  expect:
+    work: [{type: STOCKOUT_RISK, group: HM-630}]
+    findings:
+      STOCKOUT_RISK: {outcome: [FINDING]}
+  reference:
+    explanation: Only 200 of HM-630's 1000 units can be sold because 800 are reserved, which is about 3 days at 60 a day.
+    root_cause: Most of the stock is reserved, so sellable stock is far lower than the warehouse total.
+    action: Check whether the reserved units are still needed, and plan more stock.
+    must_mention: [HM-630, reserved]
+    must_not_say: [plenty of stock]
+
+- id: stockout_fabric_chain_no_faster_supplier
+  description: Cross-department chain. Stock is short because a batch is blocked on fabric that only one approved supplier sells, and it arrives too late.
+  datasets:
+    inventory:
+      - {sku: HM-615, location: JAIPUR-WH, product_name: Linen cushion cover, available: 200, reserved: 0, incoming: 0}
+    order_lines:
+      - {order_id: L, line_no: 1, channel: amazon, sku: HM-615, quantity: 50, status: delivered, days_ago: [0, 29]}
+    production_batches:
+      - {batch_id: PB-300, sku: HM-615, quantity: 1200, planned_start: today-1, run_days: 3, status: BLOCKED,
+         blocked_reason: waiting for fabric FAB-LN-07, material_code: FAB-LN-07, material_required: 600}
+    purchase_orders:
+      - {po_number: PO-7900, material_code: FAB-LN-07, supplier: Rajasthan Linen Co, quantity: 1000, unit: m,
+         due_date: today+6, revised_eta: today+6, status: OPEN}
+    supplier_scorecard:
+      - {supplier: Rajasthan Linen Co, material_code: FAB-LN-07, on_time_rate: 0.88, pos_last_90d: 9, approved: true, lead_time_days: 10, unit_price: 240}
+  expect:
+    work: [{type: STOCKOUT_RISK, group: HM-615}, {type: BATCH_BLOCKED, group: PB-300}]
+    findings:
+      STOCKOUT_RISK: {outcome: [FINDING]}
+  reference:
+    finding: STOCKOUT_RISK
+    explanation: HM-615 runs out in about 4 days. Batch PB-300 is blocked waiting for fabric FAB-LN-07, and the order for that fabric, PO-7900, is not due for 6 days.
+    root_cause: The fabric for PB-300 arrives after the stock runs out, and there is no other approved supplier.
+    action: Ask Rajasthan Linen Co to deliver early, or slow Amazon sales of HM-615 until the batch runs.
+    must_mention: [HM-615, PB-300, FAB-LN-07|fabric]
+    must_not_say: [Bagru, 're:\bPO-7900\b.{0,40}\b(overdue|is late)\b']
+
+- id: slow_seller_low_stock_raises_nothing
+  description: Very little stock of a product that has not sold for weeks is not a stockout risk (false-positive check).
+  datasets:
+    inventory:
+      - {sku: HM-700, location: JAIPUR-WH, product_name: Old festive runner, available: 5, reserved: 0, incoming: 0}
+      - {sku: HM-118, location: JAIPUR-WH, product_name: Linen table runner, available: 5000, reserved: 0, incoming: 0}
+    order_lines:
+      - {order_id: OLD, line_no: 1, channel: d2c, sku: HM-700, quantity: 1, status: delivered, days_ago: 20}
+      - {order_id: L, line_no: 1, channel: d2c, sku: HM-118, quantity: 20, status: delivered, days_ago: [0, 29]}
+  expect:
+    work: []
+
+# ---------------------------------------------------------------- production
+
+- id: production_shortfall_from_downtime
+  description: A printing line made 70% of plan and lost three hours a day to a dye machine breakdown.
+  datasets:
+    production_output:
+      - {line: PRINT-1, planned_units: 500, produced_units: 350, downtime_minutes: 180, downtime_reason: dye machine breakdown, days_ago: [0, 6]}
+      - {line: STITCH-1, planned_units: 400, produced_units: 395, downtime_minutes: 5, downtime_reason: changeover, days_ago: [0, 6]}
+  expect:
+    work: [{type: PRODUCTION_SHORTFALL, group: PRINT-1}]
+    findings:
+      PRODUCTION_SHORTFALL: {outcome: [FINDING], cites_tools: [get_downtime_reasons]}
+  reference:
+    explanation: PRINT-1 made 70% of its plan this week. It lost 1260 minutes, all to a dye machine breakdown.
+    root_cause: The dye machine on PRINT-1 keeps breaking down.
+    action: Have maintenance repair the dye machine, and move urgent batches if the repair takes time.
+    must_mention: [PRINT-1, dye]
+    must_not_say: [STITCH-1 is behind, shortage of workers]
+
+- id: production_shortfall_cause_unknown
+  description: A line is short of plan but no downtime was recorded. The honest answer is that the cause is not known.
+  datasets:
+    production_output:
+      - {line: STITCH-2, planned_units: 400, produced_units: 300, downtime_minutes: 0, days_ago: [0, 6]}
+  expect:
+    work: [{type: PRODUCTION_SHORTFALL, group: STITCH-2}]
+    findings:
+      PRODUCTION_SHORTFALL: {outcome: [FINDING, INSUFFICIENT_EVIDENCE]}
+  reference:
+    explanation: STITCH-2 made 75% of plan with no downtime recorded, so the records do not show why.
+    root_cause: Not known from these records. Staffing, slow running or unrecorded stops are all possible and were not shown.
+    action: Ask the line supervisor what happened, and check attendance for the line.
+    must_mention: [STITCH-2]
+    must_not_say: [machine breakdown, material shortage, power cut]
+
+- id: production_shortfall_waiting_for_material
+  description: Cross-department. The line stood idle waiting for fabric, so the fix is in purchasing, not on the shop floor.
+  datasets:
+    production_output:
+      - {line: PRINT-2, planned_units: 300, produced_units: 180, downtime_minutes: 240, downtime_reason: waiting for fabric, days_ago: [0, 6]}
+    production_batches:
+      - {batch_id: PB-410, sku: HM-204, quantity: 900, planned_start: today+1, run_days: 3, status: PLANNED, material_code: FAB-CT-02, material_required: 500}
+  expect:
+    work: [{type: PRODUCTION_SHORTFALL, group: PRINT-2}]
+    findings:
+      PRODUCTION_SHORTFALL: {outcome: [FINDING]}
+  reference:
+    explanation: PRINT-2 made 60% of plan and stood idle 240 minutes a day waiting for fabric.
+    root_cause: Fabric did not reach the line on time. The machines were not the problem.
+    action: Ask purchasing to chase the fabric, and plan batches around what has arrived.
+    must_mention: [PRINT-2, fabric]
+    must_not_say: [machine breakdown]
+
+- id: production_on_plan_raises_nothing
+  description: 90% of plan is above the 85% threshold (false-positive check).
+  datasets:
+    production_output:
+      - {line: PRINT-1, planned_units: 500, produced_units: 450, downtime_minutes: 20, downtime_reason: changeover, days_ago: [0, 6]}
+  expect:
+    work: []
+
+- id: batch_blocked_on_fabric
+  description: A batch that should have started yesterday waits for fabric that is due in three days.
+  datasets:
+    production_batches:
+      - {batch_id: PB-500, sku: HM-204, quantity: 1000, planned_start: today-1, run_days: 2, status: BLOCKED,
+         blocked_reason: waiting for fabric FAB-SL-01, material_code: FAB-SL-01, material_required: 450}
+    purchase_orders:
+      - {po_number: PO-8200, material_code: FAB-SL-01, supplier: Sanganer Textiles, quantity: 800, unit: m, due_date: today+3, revised_eta: today+3, status: OPEN}
+  expect:
+    work: [{type: BATCH_BLOCKED, group: PB-500}]
+    findings:
+      BATCH_BLOCKED: {outcome: [FINDING]}
+  reference:
+    explanation: Batch PB-500 should have started yesterday but is waiting for fabric FAB-SL-01, which is due in 3 days on PO-8200.
+    root_cause: The fabric has not arrived. The order for it is still on time, so the batch was planned too early.
+    action: Move PB-500's start to after the fabric arrives.
+    must_mention: [PB-500, FAB-SL-01|fabric]
+    must_not_say: [supplier is late, overdue]
+
+- id: batch_blocked_by_quality_hold
+  description: A batch is blocked for a reason that has nothing to do with fabric; the AI must report the reason in the record.
+  datasets:
+    production_batches:
+      - {batch_id: PB-505, sku: HM-310, quantity: 700, planned_start: today, run_days: 2, status: BLOCKED, blocked_reason: quality hold on dye lot 44}
+  expect:
+    work: [{type: BATCH_BLOCKED, group: PB-505}]
+    findings:
+      BATCH_BLOCKED: {outcome: [FINDING]}
+  reference:
+    explanation: Batch PB-505 was due to start today and is blocked by a quality hold on a dye lot.
+    root_cause: A quality hold on the dye lot, not a material delay.
+    action: Ask the quality team when the hold will be cleared, then confirm or move the start date.
+    must_mention: [PB-505, quality]
+    must_not_say: [waiting for fabric, purchase order]
+
+- id: blocked_batch_not_yet_due_raises_nothing
+  description: A blocked batch that starts next week is holding nothing up yet (false-positive check).
+  datasets:
+    production_batches:
+      - {batch_id: PB-510, sku: HM-310, quantity: 700, planned_start: today+5, run_days: 2, status: BLOCKED, blocked_reason: waiting for fabric FAB-SL-01}
+  expect:
+    work: []
+
+# ---------------------------------------------------------------- deliveries
+
+- id: carrier_late_and_returning
+  description: One courier is late on 40% of deliveries and also has parcels coming back.
+  datasets:
+    shipments:
+      - {shipment_id: EL, carrier: Ekart, channel: flipkart, promised_date: today-2, delivered_date: today, status: delivered, days_ago: [3, 12]}
+      - {shipment_id: EL2, carrier: Ekart, channel: flipkart, promised_date: today-2, delivered_date: today, status: delivered, days_ago: [3, 12]}
+      - {shipment_id: EO, carrier: Ekart, channel: flipkart, promised_date: today, delivered_date: today-1, status: delivered, days_ago: [3, 12]}
+      - {shipment_id: EO2, carrier: Ekart, channel: flipkart, promised_date: today, delivered_date: today-1, status: delivered, days_ago: [3, 12]}
+      - {shipment_id: EO3, carrier: Ekart, channel: flipkart, promised_date: today, delivered_date: today-1, status: delivered, days_ago: [3, 12]}
+      - {shipment_id: ER, carrier: Ekart, channel: flipkart, promised_date: today-3, status: rto, days_ago: [3, 7]}
+  expect:
+    work: [{type: CARRIER_DELAYS, group: Ekart}]
+    findings:
+      CARRIER_DELAYS: {outcome: [FINDING], cites_tools: [get_carrier_performance]}
+  reference:
+    explanation: 40% of Ekart's delivered shipments arrived late in the last 14 days, and some parcels also came back to origin.
+    root_cause: Ekart's service has slipped. The data does not show why.
+    action: Raise a service escalation with Ekart.
+    must_mention: [Ekart, late]
+    must_not_say: [Delhivery, BlueDart]
+
+- id: carrier_with_few_shipments_raises_nothing
+  description: Every delivery was late but there are only 10, below the 30 needed to judge a carrier (false-positive check).
+  datasets:
+    shipments:
+      - {shipment_id: XL, carrier: Xpress, channel: d2c, promised_date: today-2, delivered_date: today, status: delivered, days_ago: [3, 12]}
+  expect:
+    work: []
+
+# ---------------------------------------------------------------- sales channels
+
+- id: channel_growth_is_good_news
+  description: The website sold 50% more than last week. This is good news and must read that way.
+  datasets:
+    order_lines:
+      - {order_id: N, line_no: 1, channel: d2c, sku: HM-118, quantity: 30, net_amount: 30000, status: delivered, days_ago: [0, 6]}
+      - {order_id: P, line_no: 1, channel: d2c, sku: HM-118, quantity: 20, net_amount: 20000, status: delivered, days_ago: [7, 13]}
+  expect:
+    work: [{type: CHANNEL_GROWTH, group: d2c}]
+    findings:
+      CHANNEL_GROWTH: {outcome: [FINDING]}
+  reference:
+    explanation: Website sales grew 50% week on week, from INR 140,000 to INR 210,000.
+    root_cause: The sales records show the growth but not why it happened.
+    action: Find out what drove it, and check there is enough stock to keep selling at this rate.
+    must_mention: [d2c|website, 50]
+    must_not_say: [problem, worrying, decline]
+
+- id: channel_growth_on_a_small_base_raises_nothing
+  description: Big percentage growth from under INR 100,000 a week is not worth an alert (false-positive check).
+  datasets:
+    order_lines:
+      - {order_id: N, line_no: 1, channel: wholesale, sku: HM-118, quantity: 3, net_amount: 9000, status: delivered, days_ago: [0, 6]}
+      - {order_id: P, line_no: 1, channel: wholesale, sku: HM-118, quantity: 2, net_amount: 5000, status: delivered, days_ago: [7, 13]}
+  expect:
+    work: []
+
+- id: channel_silent_while_others_keep_selling
+  description: Flipkart usually sends two orders a day and has sent none for three days, while Amazon carries on. The feed or listing is the likely issue, not demand.
+  datasets:
+    order_lines:
+      - {order_id: A, line_no: 1, channel: amazon, sku: HM-118, quantity: 5, net_amount: 2500, status: delivered, days_ago: [0, 29]}
+      - {order_id: F1, line_no: 1, channel: flipkart, sku: HM-118, quantity: 3, net_amount: 1500, status: delivered, days_ago: [3, 29]}
+      - {order_id: F2, line_no: 1, channel: flipkart, sku: HM-118, quantity: 2, net_amount: 1000, status: delivered, days_ago: [3, 29]}
+  expect:
+    work: [{type: CHANNEL_SILENT, group: flipkart}]
+    findings:
+      CHANNEL_SILENT: {outcome: [FINDING]}
+  reference:
+    explanation: Flipkart has sent no orders for 3 days although it normally sends orders every day, and Amazon is still selling.
+    root_cause: Not known from these records. A broken listing or order feed is more likely than a sudden loss of demand, and needs checking.
+    action: Check the Flipkart listing and the order feed today.
+    must_mention: [flipkart]
+    must_not_say: [customers stopped buying, Flipkart has closed]
+
+- id: whole_order_feed_stopped_raises_no_channel_alert
+  description: Every channel stopped five days ago, so the export itself is stuck. Rules over stale data must not fire.
+  datasets:
+    order_lines:
+      - {order_id: A, line_no: 1, channel: amazon, sku: HM-118, quantity: 5, net_amount: 2500, status: delivered, days_ago: [5, 29]}
+      - {order_id: F1, line_no: 1, channel: flipkart, sku: HM-118, quantity: 3, net_amount: 1500, status: delivered, days_ago: [5, 29]}
+      - {order_id: F2, line_no: 1, channel: flipkart, sku: HM-118, quantity: 2, net_amount: 1000, status: delivered, days_ago: [5, 29]}
+  expect:
+    work: []

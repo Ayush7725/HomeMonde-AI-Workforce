@@ -18,7 +18,7 @@ from sqlalchemy.exc import OperationalError
 from . import actions, ai_settings, data, db, events, expr, health, home, quality, reports, runtime, security, tenancy, work
 from .db import utcnow
 from .llm import LLM, route_label
-from .models import ActionRecord, Approval, Event, Evidence, EvalResult, FindingReview, LlmUsage, Notification, Record, Report, SourceState, User, UserSession, WorkItem
+from .models import ActionRecord, Approval, Event, Evidence, EvalCandidate, EvalResult, FindingReview, LlmUsage, Notification, Record, Report, SourceState, User, UserSession, WorkItem
 from .settings import get_settings
 
 log = logging.getLogger("workforce.api")
@@ -437,7 +437,7 @@ def create_app() -> FastAPI:
 
     # ------------------------------------------------------------------ quality: reviews, usage, comparisons
     class Review(BaseModel):
-        verdict: str = Field(pattern="^(CORRECT|PARTLY|WRONG)$")
+        verdict: str = Field(pattern="^(CORRECT|PARTLY|WRONG|NOT_USEFUL)$")
         note: str = Field("", max_length=1000)
 
     @app.post("/api/work/{work_id}/review")
@@ -462,6 +462,33 @@ def create_app() -> FastAPI:
                 raise HTTPException(400, str(e)) from None
         return PlainTextResponse(body, media_type="text/yaml",
                                  headers={"Content-Disposition": f'attachment; filename="{quality.scenario_id(work_id)}.yaml"'})
+
+    @app.get("/api/eval/candidates")
+    def eval_candidates(c: Ctx = Depends(current)):
+        _owner(c)
+        with db.session() as s:
+            return {"candidates": [{"id": r.id, "work_id": r.work_id, "scenario": r.scenario_id, "employee": r.employee, "source": r.source,
+                                    "note": r.note, "created_at": r.created_at.isoformat() + "Z"} for r in quality.candidates(s, c.cfg)]}
+
+    @app.get("/api/eval/candidates/{candidate_id}/draft")
+    def eval_candidate_draft(candidate_id: int, c: Ctx = Depends(current)):
+        _owner(c)
+        with db.session() as s:
+            row = s.get(EvalCandidate, candidate_id)
+            if row is None or row.tenant_id != c.cfg.id:
+                raise HTTPException(404, "no such candidate")
+            return PlainTextResponse(row.draft, media_type="text/yaml",
+                                     headers={"Content-Disposition": f'attachment; filename="{row.scenario_id}.yaml"'})
+
+    @app.post("/api/eval/candidates/{candidate_id}/dismiss")
+    def eval_candidate_dismiss(candidate_id: int, c: Ctx = Depends(current)):
+        _owner(c)
+        with db.session() as s:
+            try:
+                quality.dismiss_candidate(s, c.cfg, candidate_id, s.get(User, c.user.id))
+            except quality.ReviewError as e:
+                raise HTTPException(404, str(e)) from None
+        return {"ok": True}
 
     class Resolve(BaseModel):
         action: str = Field(pattern="^(close|reinvestigate)$")
@@ -586,7 +613,7 @@ def create_app() -> FastAPI:
                          "cost_usd": round(cost, 4) if priced == n and cost is not None else None} for p, m, t, k, n, i, cr, o, cost, priced in rows]
             run = s.execute(select(EvalResult.run_id).where(EvalResult.tenant_id == cfg.id).order_by(EvalResult.created_at.desc()).limit(1)).scalar()
             latest = [{"scenario": r.scenario, "employee": r.employee, "status": r.status, "checks": r.checks,
-                       "strong": r.strong_model, "cheap": r.cheap_model, "cost_usd": r.cost_usd}
+                       "strong": r.strong_model, "cheap": r.cheap_model, "cost_usd": r.cost_usd, "scores": r.scores}
                       for r in s.execute(select(EvalResult).where(EvalResult.tenant_id == cfg.id, EvalResult.run_id == run)).scalars()] if run else []
             llm = LLM.load(s, cfg)
             ai = llm.cfg.ai

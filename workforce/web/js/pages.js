@@ -457,7 +457,7 @@ function feedbackCard(ctx, detail) {
   let h = '<div class="card-body"><p class="note" style="color:var(--ink-2)">Tell us once you know what really happened. It builds each AI employee\'s accuracy score.</p>';
   if (auto) h += `<p class="note" style="margin-top:8px">Checked automatically later: <b>${esc(word(VERDICT, auto.verdict))}</b></p>`;
   if (human) h += `<p class="note" style="margin-top:8px">Your team said: <b>${esc(word(VERDICT, human.verdict))}</b>${human.note ? ` · “${esc(human.note)}”` : ''}</p>`;
-  h += `<div class="choice" role="group" aria-label="Was this right?">${['CORRECT', 'PARTLY', 'WRONG'].map((v) => `<button class="btn${chosen === v ? ' selected' : ''}" data-verdict="${v}" data-work="${esc(detail.root.id)}" aria-pressed="${chosen === v}">${esc(VERDICT[v])}</button>`).join('')}</div>
+  h += `<div class="choice" role="group" aria-label="Was this right?">${['CORRECT', 'PARTLY', 'WRONG', 'NOT_USEFUL'].map((v) => `<button class="btn${chosen === v ? ' selected' : ''}" data-verdict="${v}" data-work="${esc(detail.root.id)}" aria-pressed="${chosen === v}">${esc(VERDICT[v])}</button>`).join('')}</div>
     <label class="field" for="reviewNote">What actually happened? <span>(optional)</span></label><textarea id="reviewNote" maxlength="1000" placeholder="Add a short note for the team"></textarea>
     <button class="btn primary block" style="margin-top:12px" data-save-feedback="${esc(detail.root.id)}" ${chosen ? '' : 'disabled'}>Save feedback</button>${errorNote(ctx, 'feedback')}</div>`;
   return card('Was this right?', h);

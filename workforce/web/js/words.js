@@ -48,7 +48,7 @@ export const DECISION = {
   PENDING: 'Waiting for a decision', APPROVED: 'Approved', MODIFIED: 'Approved with changes', REJECTED: 'Rejected',
   MORE_INVESTIGATION: 'Sent back to check more', EXPIRED: 'Expired before anyone decided',
 };
-export const VERDICT = { CORRECT: 'Right', PARTLY: 'Partly right', WRONG: 'Wrong' };
+export const VERDICT = { CORRECT: 'Right', PARTLY: 'Partly right', WRONG: 'Wrong', NOT_USEFUL: 'Not useful' };
 export const ROLE = { owner: 'Owner', manager: 'Manager' };
 
 export function word(map, key) {

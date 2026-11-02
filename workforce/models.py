@@ -269,7 +269,40 @@ class EvalResult(Base):
     input_tokens: Mapped[int] = mapped_column(Integer, default=0)
     output_tokens: Mapped[int] = mapped_column(Integer, default=0)
     cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    prompt_version: Mapped[str | None] = mapped_column(String(200), nullable=True)  # fingerprints of the prompts used
+    tier: Mapped[str | None] = mapped_column(String(60), nullable=True)  # tiers used, e.g. "cheap,strong"
+    scores: Mapped[dict | None] = mapped_column(JsonType, nullable=True)  # grounding, agreement, judge, usefulness (see evals.py)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class EvalRun(Base):
+    """One AI-quality run as a whole: its summary and, when it was gated, the verdict."""
+    __tablename__ = "eval_runs"
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    strong_model: Mapped[str] = mapped_column(String(150))
+    cheap_model: Mapped[str] = mapped_column(String(150))
+    judge_model: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    summary: Mapped[dict] = mapped_column(JsonType, default=dict)
+    gate: Mapped[dict | None] = mapped_column(JsonType, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class EvalCandidate(Base):
+    """A finding judged wrong, queued for a person to write the right answer and add it to the golden set."""
+    __tablename__ = "eval_candidates"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"))
+    work_id: Mapped[str] = mapped_column(String(40))
+    scenario_id: Mapped[str] = mapped_column(String(100))
+    employee: Mapped[str] = mapped_column(String(64))
+    source: Mapped[str] = mapped_column(String(10))  # human | auto
+    note: Mapped[str] = mapped_column(Text, default="")
+    draft: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(10), default="PENDING")  # PENDING | ADDED | DISMISSED | WITHDRAWN
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    __table_args__ = (UniqueConstraint("tenant_id", "work_id", name="uq_eval_candidate"),
+                      ForeignKeyConstraint(["tenant_id", "work_id"], ["work_items.tenant_id", "work_items.id"]))
 
 
 class Report(Base):

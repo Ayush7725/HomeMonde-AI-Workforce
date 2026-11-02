@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from sqlalchemy.exc import OperationalError
 
-from . import actions, data, db, health, notify, quality, reports, rules, runtime, tenancy, work
+from . import actions, costs, data, db, health, notify, quality, reports, rules, runtime, tenancy, work
 from .models import WorkItem
 from .settings import get_settings
 
@@ -105,6 +105,10 @@ class Worker:
                 quality.check_outcomes(s, cfg)
             with db.session() as s:
                 quality.propose_rule_reviews(s, cfg)
+            with db.session() as s:
+                n = costs.nightly_explain(s, cfg)
+            if n:
+                log.info("tenant %s: %d alerts queued for the nightly explanation batch", slug, n)
             with db.session() as s:
                 n = rules.schedules_due(s, cfg)
             if n:

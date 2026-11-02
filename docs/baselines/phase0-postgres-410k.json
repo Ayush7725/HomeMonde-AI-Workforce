@@ -1,0 +1,26 @@
+{
+  "measured_at": "2026-10-31T09:56:59+00:00",
+  "order_lines": 410000,
+  "skus": 1321,
+  "days": 60,
+  "database": "postgresql",
+  "python": "3.14.7",
+  "machine": "x86_64",
+  "generate_seconds": 18.7,
+  "sync_seconds": 103.6,
+  "rules_seconds": 16.6,
+  "resync_unchanged_seconds": 107.0,
+  "peak_rss_mb": {
+    "before_sync": 84.9,
+    "after_sync": 602.2,
+    "after_rules": 602.2
+  },
+  "rows_loaded": {
+    "inventory": 1321,
+    "order_lines": 410000,
+    "production_batches": 0,
+    "purchase_orders": 0,
+    "supplier_scorecard": 0
+  },
+  "work_items_created": 1
+}

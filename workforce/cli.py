@@ -146,6 +146,11 @@ def cmd_verify(a):
     sys.exit(0 if ok else 1)
 
 
+def cmd_bench(a):
+    from . import bench
+    bench.main(a.rows, a.out, a.database_url, a.keep)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="workforce")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -191,6 +196,12 @@ def main(argv=None):
     v = sub.add_parser("verify-audit", help="verify the tamper-evident audit chain")
     v.add_argument("--tenant", required=True)
     v.set_defaults(fn=cmd_verify)
+    b = sub.add_parser("bench", help="measure sync and rules speed and memory on generated data (never the live database)")
+    b.add_argument("--rows", type=int, default=410_000, help="order lines to generate")
+    b.add_argument("--out", help="also write the result as JSON to this file")
+    b.add_argument("--database-url", help="an EMPTY scratch database; default is a throwaway SQLite file")
+    b.add_argument("--keep", action="store_true", help="keep the generated files and database for inspection")
+    b.set_defaults(fn=cmd_bench)
     a = p.parse_args(argv)
     a.fn(a)
 

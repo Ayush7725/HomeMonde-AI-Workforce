@@ -11,7 +11,7 @@ from datetime import timedelta
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import actions, ai_settings, data, events, health, notify, tools, validation, work
+from . import actions, ai_settings, data, events, health, notify, tools, validation, versions, work
 from .db import utcnow
 from .llm import LLM, LLMRefused, LLMRetryable, LLMUnavailable, assistant_message, route_label
 from .metrics import MetricEngine
@@ -458,6 +458,7 @@ def _finish(db: Session, cfg: TenantConfig, item: WorkItem, finding: dict, probl
     if review_gate:
         force_status = ("NEEDS_HUMAN_REVIEW", "HUMAN_REVIEW_REQUIRED")
         basis.append("A person must check this because it is urgent and the evidence is weak")
+    finding["versions"] = versions.stamp(db, cfg.id, item)
     item.finding = finding
     for s in finding["statements"]:
         events.emit(db, cfg.id, "EVIDENCE_ADDED", f"{s['kind']} · {s['text']}", actor=item.employee, work_id=item.id,

@@ -218,6 +218,7 @@ class LlmUsage(Base):
     output_tokens: Mapped[int] = mapped_column(Integer, default=0)
     cache_read_tokens: Mapped[int] = mapped_column(Integer, default=0)
     cache_write_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    prompt_version: Mapped[str | None] = mapped_column(String(16), nullable=True)  # fingerprint of the exact system prompt
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
     __table_args__ = (Index("ix_usage_tenant_created", "tenant_id", "created_at"),
                       Index("ix_usage_tenant_work", "tenant_id", "work_id"))

@@ -9,7 +9,7 @@ from datetime import timedelta
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import providers
+from . import providers, versions
 from .db import utcnow
 from .models import LlmUsage
 from .providers import Refused, Reply, Retryable, Unavailable
@@ -116,7 +116,7 @@ class LLM:
                                 fallback=self.cfg.ai.refusal_fallback)
         except (Retryable, Refused) as e:
             if getattr(e, "reply", None):
-                self._record(db, e.reply, r, tier, task, work_id, employee)
+                self._record(db, e.reply, r, tier, task, work_id, employee, system)
             if isinstance(e, Refused):
                 raise LLMRefused(str(e)) from e
             wait = e.retry_after
@@ -127,15 +127,15 @@ class LLM:
         except Unavailable as e:
             log.error("%s rejected a request for %s: %s", r.provider, work_id, e)
             raise LLMUnavailable(str(e)) from e
-        self._record(db, reply, r, tier, task, work_id, employee)
+        self._record(db, reply, r, tier, task, work_id, employee, system)
         return reply
 
-    def _record(self, db, reply: Reply, r: ModelRoute, tier, task, work_id, employee):
+    def _record(self, db, reply: Reply, r: ModelRoute, tier, task, work_id, employee, system: str = ""):
         u = reply.usage
         db.add(LlmUsage(tenant_id=self.cfg.id, work_id=work_id, employee=employee, task=task, tier=tier, provider=r.provider,
                         model=reply.model or r.model, input_tokens=u.input_tokens, output_tokens=u.output_tokens,
                         cache_read_tokens=u.cache_read_tokens, cache_write_tokens=u.cache_write_tokens,
-                        cost_usd=cost(self.cfg, r.model, u)))
+                        cost_usd=cost(self.cfg, r.model, u), prompt_version=versions.fingerprint(system) if system else None))
         db.flush()
 
 

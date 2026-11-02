@@ -187,7 +187,122 @@ def check_outcomes(db_: Session, cfg: TenantConfig) -> int:
             if verdict == "WRONG":
                 _ask_for_test(db_, cfg, item)
             done += 1
-    return done
+    return done + track_decisions(db_, cfg)
+
+
+# ---------------------------------------------------------------- did the decision fix it?
+
+DECISION_FINAL = ("WORKED", "DID_NOT_WORK", "UNKNOWN")
+DECISION_BATCH = 200
+
+
+def _acted_at(db_: Session, cfg: TenantConfig, ap) -> tuple[object, str]:
+    """When the approved decision took effect, or (None, why not) if it has not. A person carries out a level 3 action
+    themselves, so for those the decision is the moment. A failed action cannot have fixed anything."""
+    action = cfg.actions.get(ap.action)
+    if action is not None and action.level == 3:
+        return ap.decided_at, ""
+    rec = db_.execute(select(ActionRecord).where(ActionRecord.tenant_id == cfg.id, ActionRecord.approval_id == ap.id)).scalar_one_or_none()
+    if rec is None or rec.status not in ("EXECUTED", "VERIFIED"):
+        return None, "the approved action has not run" + (f" ({rec.status.lower()})" if rec else "")
+    return rec.created_at, ""
+
+
+def _data_since(db_: Session, cfg: TenantConfig, rule, since) -> bool:
+    """Every dataset the rule reads is current and was read after the action: older figures cannot show its effect."""
+    for name in rules.rule_datasets(cfg, rule):
+        if data.freshness(db_, cfg, name)[0] != "CURRENT":
+            return False
+        state = db_.get(SourceState, (cfg.id, cfg.datasets[name].source))
+        if state is None or state.last_success is None or state.last_success < since:
+            return False
+    return True
+
+
+def _alert_now(db_: Session, cfg: TenantConfig, rule, item: WorkItem, acted_at) -> tuple[str, str]:
+    """Is the alert behind this decision still true? ("cleared" | "firing" | "unknown", in plain words)."""
+    if item.outcome == "CONDITION_CLEARED" and item.completed_at and item.completed_at >= acted_at:
+        return "cleared", "the alert closed by itself after the action"
+    if rule.kind == "threshold":
+        # An alert acted on is closed, so the rules never revisit it: the rule's own condition is asked again here.
+        if not _data_since(db_, cfg, rule, acted_at):
+            return "unknown", "no current data read since the action"
+        engine = MetricEngine(db_, cfg)
+        results = []
+        for group in work.item_groups(item.context or {}) or [None]:
+            env = {m: engine.for_group(m, rule.for_each, group, exact=True) for m in expr.names(rule.when)}
+            results.append(expr.evaluate(rule.when, env))
+        if any(r is True for r in results):
+            return "firing", "the alert's condition still holds"
+        if all(r is False for r in results):
+            return "cleared", "the alert's condition no longer holds on data read after the action"
+        return "unknown", "the figures needed to judge the alert are missing"
+    # Other kinds of rule (conflicts, invoice checks, duplicates) only speak by raising the alert again.
+    groups = {str(g) for g in work.item_groups(item.context or {})}
+    later = db_.execute(select(WorkItem).where(WorkItem.tenant_id == cfg.id, WorkItem.rule_id == rule.id, WorkItem.parent_id.is_(None),
+                                               WorkItem.created_at > acted_at).order_by(WorkItem.created_at)).scalars().all()
+    later = [w for w in later if not groups or groups & {str(g) for g in work.item_groups(w.context or {})}]
+    if any(w.outcome == "CONDITION_CLEARED" for w in later) and all(w.status in work.TERMINAL for w in later):
+        return "cleared", "the alert was raised again after the action, then closed by itself"
+    if later:
+        return "firing", "the alert was raised again after the action"
+    return "unknown", "this kind of alert cannot be re-checked until the rule raises it again"
+
+
+def _judge_decision(db_: Session, cfg: TenantConfig, ap, item: WorkItem | None, window: timedelta, now) -> tuple[str, str]:
+    rule = next((r for r in cfg.rules if r.id == item.rule_id), None) if item is not None and item.rule_id else None
+    if rule is None:
+        return "UNKNOWN", "no alert behind this decision, so there is nothing to re-check"
+    acted_at, why_not = _acted_at(db_, cfg, ap)
+    if acted_at is None:
+        if now - ap.decided_at < window:
+            return "NOT_YET", why_not
+        return "UNKNOWN", why_not
+    state, basis = _alert_now(db_, cfg, rule, item, acted_at)
+    if state == "cleared":
+        return "WORKED", basis
+    if now - acted_at < window:
+        return "NOT_YET", basis
+    if state == "firing":
+        return "DID_NOT_WORK", f"{basis} {window.days} days after the action"
+    # Past the window with nothing to go on: wait one more window for data, then say so rather than guess.
+    return ("NOT_YET", basis) if now - acted_at < 2 * window else ("UNKNOWN", basis)
+
+
+def track_decisions(db_: Session, cfg: TenantConfig) -> int:
+    """Give each approved decision an outcome: WORKED when the alert behind it cleared after the action, DID_NOT_WORK
+    when it is still there once outcomes.window_days have passed, NOT_YET until then, and UNKNOWN when it cannot be
+    checked. WORKED means the alert cleared afterwards; it cannot prove that the action is why."""
+    from .models import Approval, ClickupTask, DecisionOutcome
+    now, window = utcnow(), timedelta(days=cfg.outcomes.window_days)
+    settled = select(DecisionOutcome.approval_id).where(DecisionOutcome.tenant_id == cfg.id, DecisionOutcome.status.in_(DECISION_FINAL))
+    waiting = select(DecisionOutcome.approval_id).where(DecisionOutcome.tenant_id == cfg.id, DecisionOutcome.status == "NOT_YET")
+    # Only what was decided recently starts being tracked, so turning this on does not judge the whole archive at once.
+    approvals = db_.execute(select(Approval).where(
+        Approval.tenant_id == cfg.id, Approval.status.in_(["APPROVED", "MODIFIED"]), Approval.id.notin_(settled),
+        (Approval.decided_at >= now - 2 * window) | Approval.id.in_(waiting)).order_by(Approval.decided_at).limit(DECISION_BATCH)).scalars().all()
+    changed = 0
+    for ap in approvals:
+        item = db_.get(WorkItem, (cfg.id, ap.work_id))
+        status, basis = _judge_decision(db_, cfg, ap, item, window, now)
+        row = db_.get(DecisionOutcome, (cfg.id, ap.id))
+        if row is None:
+            row = DecisionOutcome(tenant_id=cfg.id, approval_id=ap.id, work_id=ap.work_id, status="NOT_YET", basis="", clickup_status="")
+            db_.add(row)
+        task = db_.execute(select(ClickupTask).where(ClickupTask.tenant_id == cfg.id, ClickupTask.approval_id == ap.id)
+                           .order_by(ClickupTask.id.desc()).limit(1)).scalar_one_or_none()
+        if task is not None:
+            row.clickup_status, row.clickup_closed_at = task.status, task.closed_at
+        row.checked_at, row.basis = now, basis
+        if status != row.status:
+            row.status = status
+        if status in DECISION_FINAL:
+            row.settled_at = now
+            people = f" ClickUp task is {task.status}." if task is not None and task.status else ""
+            events.emit(db_, cfg.id, "DECISION_OUTCOME", f"Decision {ap.id}: {status.replace('_', ' ').lower()} · {basis}.{people}",
+                        work_id=ap.work_id, emp=ap.employee, approval=ap.id, outcome=status, clickup_status=task.status if task else None)
+            changed += 1
+    return changed
 
 
 # ---------------------------------------------------------------- scenario suite

@@ -467,13 +467,20 @@ class EmailConfig(Strict):
     body_param: str = "message"
 
 
+class ClickupActionConfig(Strict):
+    """Per-action overrides for handler: clickup."""
+    list_id: str | None = None
+    due_days: int | None = Field(None, ge=0, le=365)
+
+
 class ActionConfig(Strict):
     label: str
     description: str
-    handler: Literal["record", "webhook", "email"] = "record"
+    handler: Literal["record", "webhook", "email", "clickup"] = "record"
     url: str | None = None
     secret: str | None = None
     email: EmailConfig | None = None
+    clickup: ClickupActionConfig | None = None
     params: dict[str, ParamSpec]
     amount: str | None = None  # expression over params, e.g. "quantity * unit_price"
     level: Literal[1, 2, 3] = 2  # 1 auto, 2 human approves, 3 human only
@@ -495,6 +502,119 @@ class ActionConfig(Strict):
             if unknown:
                 raise ValueError(f"amount uses unknown params {unknown}")
         return self
+
+
+def _env_secret(v: str, what: str) -> None:
+    if not _ENV.search(v):
+        raise ValueError(f"{what} must come from the environment, e.g. ${{MY_TOKEN}}; secrets never live in the pack")
+
+
+class ClickupConfig(Strict):
+    """ClickUp handoff (API v2). token is a personal API token or OAuth access token, always from the environment.
+    assignees maps a person's email (the approver) or an area id to a ClickUp user id: the approver wins, then the
+    action's area, then default_assignee. idempotency_field: optional id of a text custom field on the list that
+    stores the workforce key, so a retried create finds the task it already made (otherwise a marker line in the
+    description is searched)."""
+    token: str
+    list_id: str
+    api_url: str = "https://api.clickup.com"
+    assignees: dict[str, int] = {}
+    default_assignee: int | None = None
+    due_days: int | None = Field(3, ge=0, le=365)
+    priorities: dict[Priority, int] = {"CRITICAL": 1, "HIGH": 2, "MEDIUM": 3, "LOW": 4}
+    tags: list[str] = []
+    idempotency_field: str | None = None
+    follow_up_decisions: bool = False  # every approved decision (any handler) also becomes a ClickUp follow-up task
+    poll_minutes: int = Field(30, ge=5, le=1440)
+    max_attempts: int = Field(5, ge=1, le=10)
+
+    @model_validator(mode="after")
+    def _check(self):
+        _env_secret(self.token, "clickup.token")
+        bad = {k: v for k, v in self.priorities.items() if v not in (1, 2, 3, 4)}
+        if bad:
+            raise ValueError(f"clickup.priorities must be 1 (urgent) to 4 (low): {bad}")
+        return self
+
+
+BriefPart = Literal["title", "overview", "top1", "top2", "top3", "link"]
+
+
+class WhatsAppTemplate(Strict):
+    """An approved WhatsApp message template. body lists what fills its {{1}}, {{2}}, ... parameters, in order.
+    link_button: the template has a URL button whose dynamic suffix is the task's or brief's path."""
+    name: str = Field(pattern=r"^[a-z0-9_]{1,512}$")
+    language: str = "en"
+    body: list[BriefPart] = ["title", "top1", "top2", "top3", "link"]
+    link_button: bool = False
+
+
+class WhatsAppConfig(Strict):
+    """WhatsApp Cloud API: POST {api_url}/{api_version}/{phone_number_id}/messages with a bearer token."""
+    phone_number_id: str
+    token: str
+    api_version: str = Field("v25.0", pattern=r"^v\d+\.\d+$")  # Meta retires versions; move this up over time
+    api_url: str = "https://graph.facebook.com"
+    template: WhatsAppTemplate
+
+    @model_validator(mode="after")
+    def _check(self):
+        _env_secret(self.token, "whatsapp.token")
+        return self
+
+
+class DeliveryChannel(Strict):
+    """Where finished briefs go. to: email addresses, WhatsApp numbers in international format (+91...), or webhook
+    URLs; each may be an ${ENV} reference. hour: do not send before this local hour."""
+    id: str | None = Field(None, pattern=ID)
+    kind: Literal["email", "whatsapp", "webhook"]
+    to: list[str] = Field(min_length=1)
+    reports: list[Literal["daily", "weekly", "monthly"]] = ["daily"]
+    hour: int | None = Field(None, ge=0, le=23)
+    email: EmailConfig | None = None
+    whatsapp: WhatsAppConfig | None = None
+    secret: str | None = None  # webhook: HMAC-SHA256 signing secret
+    include_sensitive: bool = False  # also carry what sensitive employees (HR) found; off, it stays in the app
+
+    @property
+    def key(self) -> str:
+        return self.id or self.kind
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.kind == "email" and not self.email:
+            raise ValueError("email delivery needs email settings (smtp_url, sender)")
+        if self.kind == "whatsapp" and not self.whatsapp:
+            raise ValueError("whatsapp delivery needs whatsapp settings (phone_number_id, token, template)")
+        for t in self.to:  # the errors never repeat the value: a phone number is personal data
+            if _ENV.search(t):
+                continue
+            if self.kind == "email" and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", t):
+                raise ValueError("an email delivery recipient is not an email address")
+            if self.kind == "whatsapp" and not re.match(r"^\+?[1-9]\d{7,14}$", t.replace(" ", "")):
+                raise ValueError("a WhatsApp recipient must be a full international number, e.g. +9198XXXXXXXX")
+            if self.kind == "webhook" and not t.startswith(("https://", "http://")):
+                raise ValueError("a webhook delivery target must be an http(s) URL")
+        return self
+
+
+class DeliveryConfig(Strict):
+    public_url: str | None = None  # base URL of the app for links; else WORKFORCE_PUBLIC_URL
+    max_attempts: int = Field(5, ge=1, le=10)
+    channels: list[DeliveryChannel] = []
+
+    @model_validator(mode="after")
+    def _check(self):
+        keys = [c.key for c in self.channels]
+        dup = sorted({k for k in keys if keys.count(k) > 1})
+        if dup:
+            raise ValueError(f"delivery channels need distinct ids ({', '.join(dup)} used twice); add id: to each")
+        return self
+
+
+class OutcomeTrackingConfig(Strict):
+    """How long a decision's alert has to clear before the decision counts as not having worked."""
+    window_days: int = Field(7, ge=1, le=90)
 
 
 class EmployeeConfig(Strict):
@@ -571,6 +691,16 @@ class TenantConfig(Strict):
     notify: NotifyConfig = NotifyConfig()
     fx: FxConfig | None = None
     layout: LayoutConfig
+    delivery: DeliveryConfig = DeliveryConfig()
+    clickup: ClickupConfig | None = None
+    outcomes: OutcomeTrackingConfig = OutcomeTrackingConfig()
+
+    @model_validator(mode="after")
+    def _follow_through_refs(self):
+        for name, a in self.actions.items():
+            if a.handler == "clickup" and self.clickup is None:
+                raise ValueError(f"action {name}: handler clickup needs a clickup section (token, list_id)")
+        return self
 
     @model_validator(mode="after")
     def _cross_refs(self):

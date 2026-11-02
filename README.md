@@ -73,6 +73,9 @@ workforce/
   wording.py    cheap-model rewording of verified text, with the number check
   reports.py    daily, weekly and monthly briefs
   notify.py     notifications for material events (in-app, optional signed webhook)
+  delivery.py   briefs sent outside the app (email, WhatsApp Cloud API, webhook), once per recipient
+  clickup.py    ClickUp tasks for approved decisions, and polling their status
+  outbound.py   shared HTTP and SMTP calls, with errors that are safe to store
   health.py     pause/kill switch, health per AI employee, worker heartbeat
   quality.py    reviews, accuracy, outcome checks, rule reviews and the scenario test suite
   validation.py grounding and output guard
@@ -260,6 +263,10 @@ provider with `workforce eval` before relying on it (structured-output support v
   in a throwaway database through the real pipeline.
 - **Briefs:** daily (at `reports.daily_hour` local time), weekly and monthly, from verified findings,
   decisions, data health and workforce health. Managers see only items from their areas.
+- **Reaching the founder and following through** (optional, per company): briefs by email, WhatsApp or
+  webhook, once per recipient; approved decisions handed to ClickUp without duplicates; and an outcome for
+  each decision, based on whether its alert went away. Setup and credentials are in
+  [docs/DELIVERY.md](docs/DELIVERY.md).
 - **Notifications:** only for high-priority findings, decisions waiting, failed actions and data
   sources that fail twice in a row. Optional delivery to a webhook (`notify.webhook`, HMAC-signed).
 - **Sensitive employees** (`sensitive: true`, e.g. People/HR) may only use aggregate tools; only owners

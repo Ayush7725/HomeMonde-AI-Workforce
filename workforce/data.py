@@ -887,6 +887,7 @@ def _sync_dataset(db: Session, cfg: TenantConfig, source_id: str, name: str, ds:
     else:
         clear_issues(db, cfg, source_id, name, "invalid_rows")
     _report_schema(db, cfg, source_id, name, ds, renamed, unknown)
+    _report_quality_jump(db, cfg, source_id, name, ds, run, len(errors), total)
     old = _report_stale(db, cfg, source_id, name, ds)
     _report_signs(db, cfg, source_id, name, ds, kept3)
     _report_blanks(db, cfg, source_id, name, ds, [r for r, _, _ in kept3])
@@ -896,6 +897,26 @@ def _sync_dataset(db: Session, cfg: TenantConfig, source_id: str, name: str, ds:
     # snapshots replace the whole picture daily; only upserts have "new" rows
     return {"written": len(kept3), "rejected": len(errors), "new": _count(db, cfg.id, silver) - before if ds.mode == "upsert" else None,
             "problem": None, "old": old}
+
+
+def _report_quality_jump(db: Session, cfg: TenantConfig, source_id: str, name: str, ds: DatasetConfig, run: IngestionRun,
+                         bad: int, total: int) -> None:
+    """A feed still under its refusal limit, but suddenly twice as dirty as its last two weeks, has changed somehow."""
+    if not total:
+        return
+    since = utcnow() - timedelta(days=14)
+    past = db.execute(select(IngestionRun.rows_quarantined, IngestionRun.rows_in).where(
+        IngestionRun.tenant_id == cfg.id, IngestionRun.dataset == name, IngestionRun.status == "LOADED",
+        IngestionRun.id != run.id, IngestionRun.started_at >= since)).all()
+    seen = sum(n for _, n in past)
+    rate, usual = bad / total, sum(q for q, _ in past) / seen if seen else None
+    if usual is None or rate < 0.01 or rate < 2 * usual:
+        clear_issues(db, cfg, source_id, name, "quality_jump")
+        return
+    raise_issue(db, cfg, source_id, name, [
+        f"{rate:.1%} of the rows in the latest {ds.label} were set aside; over the past two weeks it was {usual:.1%}.",
+        "The export may have changed. Figures still use the rows that passed, but check it before relying on them."],
+        topic="quality_jump", title="Many more bad rows than usual")
 
 
 def _report_schema(db: Session, cfg: TenantConfig, source_id: str, name: str, ds: DatasetConfig, renamed: list[str],

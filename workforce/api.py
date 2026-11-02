@@ -387,6 +387,13 @@ def create_app() -> FastAPI:
         with db.session() as s:
             return {"datasets": datadesk.summary(s, c.cfg, datadesk.visible_datasets(c.cfg, c.areas()))}
 
+    @app.get("/api/data/pipeline")
+    def data_pipeline(c: Ctx = Depends(current)):
+        if not c.is_owner:
+            raise HTTPException(403, "owners only")
+        with db.session() as s:
+            return {"queue": health.queue_status(s, c.cfg)}
+
     @app.get("/api/data/quarantine")
     def data_quarantine(dataset: str | None = None, status: str = "waiting", limit: int = 100, c: Ctx = Depends(current)):
         names = datadesk.visible_datasets(c.cfg, c.areas())

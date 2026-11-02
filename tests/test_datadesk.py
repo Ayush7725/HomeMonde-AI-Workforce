@@ -270,3 +270,20 @@ def test_replay_cli_and_secret_lint(env):
     dump["sources"]["db2"] = {"type": "sql", "location": "postgresql://u:hunter2@h/d"}
     with pytest.raises(ValueError, match="secret"):
         TenantConfig.model_validate(dump)
+
+
+def test_a_queue_falling_behind_is_raised(env):
+    from workforce import db, health, work
+    from workforce.models import Notification, WorkItem
+    with db.session() as s:
+        assert health.warn_if_behind(s, env.cfg) is False
+        item = work.create(s, env.cfg, employee="inventory_ai", type_="X", priority="LOW", title="t", subject="t", origin="rule",
+                           context={}, next_step="x")
+        item.created_at = db.utcnow() - timedelta(hours=3)
+    with db.session() as s:
+        q = health.queue_status(s, env.cfg)
+        assert q["queued"] == 1 and q["falling_behind"]
+        assert health.warn_if_behind(s, env.cfg) is True
+    with db.session() as s:
+        assert s.execute(select(Notification).where(Notification.kind == "queue_behind")).scalars().first()
+        assert s.get(WorkItem, ("homemonde", item.id)).status == "QUEUED"

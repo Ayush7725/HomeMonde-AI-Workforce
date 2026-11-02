@@ -109,6 +109,8 @@ class Worker:
                 log.info("tenant %s: %d expired decisions or unconfirmed actions closed", slug, n)
             self._isolated(slug, clickup.poll, cfg)  # throttled per task, by poll_minutes
             with db.session() as s:
+                health.warn_if_behind(s, cfg)
+            with db.session() as s:
                 quality.check_outcomes(s, cfg)
             with db.session() as s:
                 quality.propose_rule_reviews(s, cfg)

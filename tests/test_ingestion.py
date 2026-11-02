@@ -339,3 +339,18 @@ def test_snapshot_rows_keep_a_bronze_copy_per_day(env, monkeypatch):
     monkeypatch.setattr(data, "today", lambda cfg: t + timedelta(days=1))
     _sync(env)  # the same file on a new day is a new snapshot, not "unchanged"
     assert _count(RawRecord, dataset="inventory") == 2
+
+
+def test_a_sudden_jump_in_bad_rows_is_raised_even_under_the_refusal_limit(env):
+    from workforce import db
+    from workforce.models import WorkItem
+    t = _today(env)
+    rows = _lines(t, 200)
+    write_csv(env.exports / "order_lines.csv", rows)
+    _sync(env)
+    for i in range(6):
+        rows[i]["quantity"] = "bad"
+    write_csv(env.exports / "order_lines.csv", rows)
+    assert _sync(env)["order_lines"] == 194  # 3%: under the 5% limit, so it loads
+    with db.session() as s:
+        assert s.execute(select(WorkItem.status).where(WorkItem.title.like("Many more bad rows%"))).scalar_one() == "NEEDS_HUMAN_REVIEW"

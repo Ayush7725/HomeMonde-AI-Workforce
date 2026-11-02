@@ -43,6 +43,32 @@ def worker_status(db: Session) -> dict:
 KINDS = ("employee", "action", "source")
 
 
+QUEUE_LATE_AFTER = timedelta(hours=2)
+
+
+def queue_status(db: Session, cfg: TenantConfig) -> dict:
+    """How the work queue is doing: depth, age of the oldest waiting item, retries, and whether it is falling behind."""
+    waiting = db.execute(select(func.count(), func.min(WorkItem.created_at)).where(
+        WorkItem.tenant_id == cfg.id, WorkItem.status == "QUEUED")).one()
+    running = db.execute(select(func.count()).select_from(WorkItem).where(
+        WorkItem.tenant_id == cfg.id, WorkItem.status.in_(("RUNNING", "INVESTIGATING", "VALIDATING")))).scalar()
+    retries = db.execute(select(func.count()).select_from(WorkItem).where(
+        WorkItem.tenant_id == cfg.id, WorkItem.status == "QUEUED", WorkItem.attempts > 0)).scalar()
+    age = (utcnow() - waiting[1]).total_seconds() / 60 if waiting[1] else 0
+    return {"queued": waiting[0], "running": running, "retrying": retries, "oldest_waiting_minutes": round(age, 1),
+            "falling_behind": age > QUEUE_LATE_AFTER.total_seconds() / 60, "worker": worker_status(db)}
+
+
+def warn_if_behind(db: Session, cfg: TenantConfig) -> bool:
+    from . import notify
+    q = queue_status(db, cfg)
+    if not q["falling_behind"]:
+        return False
+    notify.send(db, cfg, kind="queue_behind", severity="HIGH", title="AI work is waiting too long",
+                verified=f"{q['queued']} items are waiting and the oldest has waited {q['oldest_waiting_minutes']:.0f} minutes.")
+    return True
+
+
 def paused_set(db: Session, tenant_id: str, kind: str = "employee") -> set[str]:
     return set(db.execute(select(Control.target).where(Control.tenant_id == tenant_id, Control.kind == kind, Control.paused)).scalars())
 

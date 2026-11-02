@@ -1,6 +1,7 @@
 """Operator CLI: validate packs, migrate, manage users, sync on demand, run the API and the worker."""
 import argparse
 import getpass
+import json
 import os
 import sys
 from pathlib import Path
@@ -111,13 +112,21 @@ def cmd_report(a):
 
 
 def cmd_eval(a):
-    from . import db, quality, tenancy
+    from . import db, evals, quality, tenancy
+    from .models import EvalRun
     from .tenancy import ModelRoute
     with db.session() as s:
         tenancy.register_all(s)
     strong = ModelRoute.model_validate(a.strong) if a.strong else None
     cheap = ModelRoute.model_validate(a.cheap) if a.cheap else None
-    run_id, results = quality.run_suite(a.tenant, strong, cheap, a.scenario)
+    grader = ModelRoute.model_validate(a.judge) if a.judge else None
+    baseline = None
+    if a.baseline:
+        try:
+            baseline = evals.read_baseline(a.baseline)
+        except ValueError as e:
+            sys.exit(str(e))
+    run_id, results = quality.run_suite(a.tenant, strong, cheap, a.scenario, judge=grader, use_judge=not a.no_judge)
     if not results:
         sys.exit(f"no scenarios in {quality.suite_path(a.tenant)}")
     for r in results:
@@ -128,7 +137,52 @@ def cmd_eval(a):
                 print(f"         {c['result']:<7} {c['check']} {c['detail']}")
     print(f"run {run_id}: {sum(r.status == 'PASSED' for r in results)} passed, {sum(r.status == 'FAILED' for r in results)} failed, "
           f"{sum(r.status == 'SKIPPED' for r in results)} skipped (AI checks skipped when no model credentials are set)")
-    sys.exit(1 if any(r.status == "FAILED" for r in results) else 0)
+    if not (a.gate or a.baseline or a.write_baseline):
+        sys.exit(1 if any(r.status == "FAILED" for r in results) else 0)
+    with db.session() as s:
+        run = s.get(EvalRun, (a.tenant, run_id))
+        summary = run.summary
+        limits = evals.settings(a.tenant)["gate"]
+        verdict = evals.gate(summary, baseline, limits["min_grounding"], limits["max_agreement_drop"])
+        run.gate = verdict
+    print()
+    print(evals.report_text(summary, verdict))
+    report = {**summary, "gate": verdict}
+    print()
+    print(json.dumps(report, indent=2, sort_keys=True))
+    if a.write_baseline:
+        if verdict["passed"]:
+            Path(a.write_baseline).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+            print(f"baseline written to {a.write_baseline}", file=sys.stderr)
+        else:
+            print("baseline NOT written: this run did not pass the gate", file=sys.stderr)
+    sys.exit(0 if verdict["passed"] else 1)
+
+
+def cmd_eval_candidates(a):
+    from . import db, quality, tenancy
+    with db.session() as s:
+        cfg = tenancy.register_all(s)[a.tenant]
+        rows = quality.candidates(s, cfg)
+        if not rows:
+            print("no golden-set candidates waiting")
+        for r in rows:
+            print(f"{r.id:<5} {r.work_id:<20} {r.employee:<18} {r.source:<6} {r.scenario_id}" + (f"  \"{r.note}\"" if r.note else ""))
+            if a.show:
+                print(r.draft)
+        if rows and not a.show:
+            print("Use --show to print the drafts. Write the right answer, then add a draft to the evals/ folder.")
+
+
+def cmd_cost_report(a):
+    from . import costs, db, tenancy
+    with db.session() as s:
+        tenancy.register_all(s)
+        try:
+            r = costs.report(s, a.tenant, a.month)
+        except ValueError as e:
+            sys.exit(str(e))
+    print(json.dumps(r, indent=2, sort_keys=True) if a.json else costs.report_text(r))
 
 
 def cmd_eval_draft(a):
@@ -188,7 +242,21 @@ def main(argv=None):
     ev.add_argument("--strong", help="override the strong model as provider:model, e.g. anthropic:claude-sonnet-5-5")
     ev.add_argument("--cheap", help="override the cheap model as provider:model")
     ev.add_argument("--scenario", action="append", help="run only this scenario id (repeatable)")
+    ev.add_argument("--gate", action="store_true", help="exit non-zero unless the run passes the quality gate; prints a summary and a JSON report")
+    ev.add_argument("--baseline", help="eval report to compare agreement with (written by --write-baseline)")
+    ev.add_argument("--write-baseline", help="save this run as the baseline, if it passes the gate")
+    ev.add_argument("--judge", help="grade with this model as provider:model (default: the company's strong model)")
+    ev.add_argument("--no-judge", action="store_true", help="deterministic checks only, no judge calls")
     ev.set_defaults(fn=cmd_eval)
+    ec = sub.add_parser("eval-candidates", help="list findings judged wrong that are waiting to join the golden set")
+    ec.add_argument("--tenant", required=True)
+    ec.add_argument("--show", action="store_true", help="also print each test draft")
+    ec.set_defaults(fn=cmd_eval_candidates)
+    cr = sub.add_parser("cost-report", help="AI cost and tokens for a month, by employee, task, tier, model and prompt version")
+    cr.add_argument("--tenant", required=True)
+    cr.add_argument("--month", required=True, help="YYYY-MM")
+    cr.add_argument("--json", action="store_true")
+    cr.set_defaults(fn=cmd_cost_report)
     ed = sub.add_parser("eval-draft", help="print a quality-test draft built from a finding's source records")
     ed.add_argument("--tenant", required=True)
     ed.add_argument("--work", required=True, help="work item id, e.g. INV-2026-00012")

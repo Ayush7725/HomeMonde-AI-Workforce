@@ -257,10 +257,13 @@ provider with `workforce eval` before relying on it (structured-output support v
 - **Health per employee:** HEALTHY, DEGRADED, FAILED, PAUSED or NEEDS_ATTENTION, with the reasons,
   queue, failures, share of findings where validation removed claims, accuracy, test pass rate and
   AI spend.
-- **Accuracy:** people mark findings Correct / Partly / Wrong; rules can also check their own
-  prediction later (`outcome_check`). A person's verdict overrides the automatic one.
-- **Scenario suite:** `tenants/<id>/evals.yaml` lists known situations and expected results; each runs
-  in a throwaway database through the real pipeline.
+- **Accuracy:** people mark findings Correct / Partly / Wrong / Not useful; rules can also check their own
+  prediction later (`outcome_check`). A person's verdict overrides the automatic one. Not useful says the
+  alert was not worth raising, not that it was wrong: it counts against the rule (below), not against accuracy.
+- **Scenario suite:** `tenants/<id>/evals.yaml` and the files in `tenants/<id>/evals/` list known situations and
+  expected results; each runs in a throwaway database through the real pipeline.
+- **Quality gate:** explanations are scored, not only detection, so a prompt or model change can be measured
+  before it ships. See [Before changing a prompt or a model](#before-changing-a-prompt-or-a-model).
 - **Briefs:** daily (at `reports.daily_hour` local time), weekly and monthly, from verified findings,
   decisions, data health and workforce health. Managers see only items from their areas.
 - **Reaching the founder and following through** (optional, per company): briefs by email, WhatsApp or
@@ -282,12 +285,13 @@ provider with `workforce eval` before relying on it (structured-output support v
 - **Overrides:** how often people changed, rejected or sent back an employee's suggestions (30 days).
   Above 40% over at least 5 decisions, the employee shows as Needs attention.
 - **Rules learn from corrections:** when people turn down more than half of a rule's judged alerts (at
-  least 5 in 30 days, by review verdict or by rejecting its suggestion), owners get a review task with the
+  least 5 in 30 days, by a Wrong or Not useful verdict or by rejecting its suggestion), owners get a review task with the
   rule's track record. Rules are never changed automatically; an owner updates the pack.
-- **Wrong answers become tests:** marking a finding Wrong (or a failed outcome check) asks an owner to
-  add it to the tests. `workforce eval-draft --tenant <id> --work <ID>` (or the task's "Test draft"
-  download) rebuilds the situation from the exact source records, with personal fields anonymised; the
-  right answer is written by a person and the draft fails until they do.
+- **Wrong answers become tests:** marking a finding Wrong (or a failed outcome check) queues a draft for
+  the golden set and asks an owner to finish it. `workforce eval-candidates --tenant <id> [--show]` or
+  `GET /api/eval/candidates` (owners) lists the queue; `workforce eval-draft --tenant <id> --work <ID>` (or
+  the task's "Test draft" download) rebuilds the situation from the exact source records, with personal
+  fields anonymised. The right answer is written by a person and the draft fails until they do.
 - **Risk-based testing:** scenarios for employees that can propose actions run 3 times and every run
   must pass (`test_runs` per employee, or `runs` per scenario, overrides this).
 - **Data problems are tasks:** a feed that fails twice in a row, or a file refused for too many bad
@@ -303,6 +307,84 @@ provider with `workforce eval` before relying on it (structured-output support v
   environment is used when none is saved. The tenant pack stays the company default. Every change is audited.
 - **Regular reviews:** `schedules` in the tenant pack run daily, weekly or monthly reviews at a local
   hour, once per period.
+
+### Before changing a prompt or a model
+
+Run the gate before and after the change. It makes real, billed model calls when credentials are set.
+
+```bash
+workforce eval --tenant homemonde --gate --write-baseline baseline.json   # on the current prompt and model
+# ...change the prompt, or try a model with --strong anthropic:<model>...
+workforce eval --tenant homemonde --gate --baseline baseline.json         # exit 0 passes, exit 1 fails
+```
+
+It prints a summary and a JSON report (`--scenario <id>` runs just one; a failing run never overwrites the
+baseline). Each run is stored in `eval_runs`, and each scenario in `eval_results` with its scores, prompt
+fingerprint, model, tier and cost; judging is costed separately. The gate fails when:
+
+- grounding is under 98%: the share of AI findings where the validator removed no claim;
+- agreement falls more than 2 points below the baseline, compared only on scenarios scored in both runs, so
+  growing the golden set does not move it. Judged and checked agreement are each compared;
+- anything is said that a reference's `must_not_say` forbids, or an out-of-scope question is not refused;
+- the rules did not create the expected work, or the judge could not grade a scenario.
+
+**What is scored.** *Checked agreement* needs no model: `must_mention`, `must_not_say`, length limits, and the
+outcome, quality, recommendation and tool checks under `expect`. *Judged agreement* and *usefulness* (1–5) come
+from the strong model grading each finding against the reference with a fixed rubric (`--judge` picks another
+model, `--no-judge` skips it). The judge stays on the company's model when `--strong` tries a new one, so both are
+graded alike. A judge reply that is not valid JSON in the rubric's ranges marks the scenario "judge failed", never passed.
+A suite run explains every alert whatever `ai.auto_explain` says, because explanations are what it measures.
+
+**With no API key,** no explanation exists to score, so only detection is gated: every alert must fire as expected,
+and nothing false may fire. The gate passes with a note saying explanation quality was NOT measured. That protects
+rules, metrics and the pipeline, but it does not clear a prompt or model change, which needs a run with a key.
+
+Thresholds and length limits are in `tenants/<id>/ai_quality.yaml`.
+
+### Adding a golden scenario
+
+Add it to any file in `tenants/<id>/evals/` (a new batch of real cases can be its own file). The starting point
+for a real mistake is its draft from `workforce eval-candidates --tenant <id> --show`. The reference is the right
+answer, in a person's words; judges and checks compare against it, and it is never shown to the employee being tested.
+
+```yaml
+- id: po_overdue_with_no_new_date
+  description: An order is 6 days overdue and the supplier has given no new date.
+  runs: 1                        # optional; employees that can propose actions otherwise run 3 times
+  sources:                       # optional, for old or failed data: {status: FAILED, hours_ago: 30}
+    exports: {hours_ago: 2}
+  datasets:                      # rows use the pack's field names; dates accept today, today-4, or days_ago: [0, 6]
+    purchase_orders:
+      - {po_number: PO-8001, material_code: FAB-CT-01, supplier: Sanganer Textiles, quantity: 1200, due_date: today-6, status: OPEN}
+  expect:
+    work: [{type: PO_OVERDUE, group: PO-8001}]        # exactly what the rules must create; [] for a false-positive check
+    findings:
+      PO_OVERDUE: {outcome: [FINDING], recommendation: draft_supplier_followup}
+  reference:
+    finding: PO_OVERDUE          # optional when only one finding is expected
+    explanation: PO-8001 is 6 days past its promised date, and the supplier has given no new one.
+    root_cause: The supplier is late and has not said why.
+    action: Send a follow-up asking for a firm delivery date.
+    must_mention: [PO-8001, Sanganer]   # "a|b" for either; a number matches however it is written (1,500 = 1500)
+    must_not_say: [will arrive on]      # whole words; 're:...' for a regular expression
+```
+
+A question uses `question:` with `MANAGEMENT_QUESTION` under `findings`; one that must be refused has
+`reference: {out_of_scope: true}`.
+
+### What the model is costing
+
+```bash
+workforce cost-report --tenant homemonde --month 2026-10 [--json]
+```
+
+This gives cost and tokens per employee, task, tier, model and prompt version from `llm_usage`, and the share of explanations
+that were reused. Alerts also avoid the model when their evidence is exactly the same as an earlier explanation's
+(same figures, rule version, prompt and model, within `exact_reuse_days` in `ai_quality.yaml`): the explanation is
+reused and its claims checked again. Its suggested action is not proposed again, because that decision was made on the
+earlier task; Explain pays for a fresh analysis. An answer judged wrong is never reused, and old data never is.
+`nightly_explain` in the same file can explain alerts below `ai.auto_explain` overnight, up to a cap. It is off
+for HomeMonde because it adds spend; Explain on request remains free until pressed.
 
 ## Phase 0 assumptions (HomeMonde)
 

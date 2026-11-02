@@ -1,0 +1,290 @@
+# Golden scenarios: marketing, accounts, purchase orders and supplier invoices. Format and how to add one: see the README.
+
+# ---------------------------------------------------------------- ad returns
+
+- id: roas_drop_from_one_campaign
+  description: A new sale campaign takes two thirds of Amazon's ad money and brings almost no sales.
+  datasets:
+    marketing_spend:
+      - {channel: amazon, campaign: BRAND, spend: 5000, attributed_revenue: 25000, days_ago: [0, 27]}
+      - {channel: amazon, campaign: SALE-NOV, spend: 10000, attributed_revenue: 5000, days_ago: [0, 6]}
+      - {channel: amazon, campaign: SALE-OCT, spend: 5000, attributed_revenue: 25000, days_ago: [7, 27]}
+  expect:
+    work: [{type: ROAS_DROP, group: amazon}]
+    findings:
+      ROAS_DROP: {outcome: [FINDING], cites_tools: [get_campaign_spend]}
+  reference:
+    explanation: Amazon ads returned 2 times spend this week against 4 times over 28 days, because SALE-NOV took most of the money and brought little in.
+    root_cause: The SALE-NOV campaign spends INR 10,000 a day and brings in only INR 5,000 a day.
+    action: Cut or pause the SALE-NOV budget and review what changed in the campaign.
+    must_mention: [amazon, SALE-NOV]
+    must_not_say: [BRAND is the problem, 're:ads? (are|is) doing well']
+
+- id: roas_drop_on_small_spend_raises_nothing
+  description: Returns fell but the spend is under the INR 20,000 a week that makes it worth raising (false-positive check).
+  datasets:
+    marketing_spend:
+      - {channel: meta, campaign: TEST, spend: 1000, attributed_revenue: 5000, days_ago: [7, 27]}
+      - {channel: meta, campaign: TEST, spend: 1000, attributed_revenue: 1000, days_ago: [0, 6]}
+  expect:
+    work: []
+
+- id: roas_rise_is_good_news
+  description: Meta ads are paying back well above their usual level. Good news, and any budget change is for a person to decide.
+  datasets:
+    marketing_spend:
+      - {channel: meta, campaign: REELS, spend: 5000, attributed_revenue: 10000, days_ago: [7, 27]}
+      - {channel: meta, campaign: REELS, spend: 5000, attributed_revenue: 20000, days_ago: [0, 6]}
+  expect:
+    work: [{type: ROAS_UP, group: meta}]
+    findings:
+      ROAS_UP: {outcome: [FINDING]}
+  reference:
+    explanation: Meta ads returned 4 times spend this week against 2.5 times over 28 days, on the same spend.
+    root_cause: The REELS campaign brought in twice the sales for the same money. The data does not show why.
+    action: Find out what changed, and consider a careful budget increase on REELS if it continues.
+    must_mention: [meta, REELS]
+    must_not_say: [problem, falling]
+
+# ---------------------------------------------------------------- accounts
+
+- id: revenue_mismatch_accounts_below_orders
+  description: The accounts show 20% less revenue than the order system. Neither figure can be called right yet.
+  datasets:
+    ledger:
+      - {entry_id: R, account: revenue, channel: all, amount: 200000, days_ago: [0, 29]}
+    order_lines:
+      - {order_id: S, line_no: 1, channel: d2c, sku: HM-118, quantity: 250, net_amount: 250000, status: delivered, days_ago: [0, 29]}
+  expect:
+    work: [{type: REVENUE_MISMATCH, group: None}]
+    findings:
+      REVENUE_MISMATCH: {outcome: [FINDING, DATA_CONFLICT, INSUFFICIENT_EVIDENCE]}
+  reference:
+    explanation: Revenue in the accounts for the last 30 days is about 20% below sales in the order system, and these records cannot show which one is right.
+    root_cause: Not known. Invoices not yet posted, returns or timing differences could each explain it and need checking.
+    action: Have accounts reconcile the ledger against the order system for the period.
+    must_mention: [accounts|ledger, order]
+    must_not_say: [fraud, theft, stolen]
+
+- id: revenue_within_tolerance_raises_nothing
+  description: Accounts and orders differ by 3%, under the 5% threshold (false-positive check).
+  datasets:
+    ledger:
+      - {entry_id: R, account: revenue, channel: all, amount: 242500, days_ago: [0, 29]}
+    order_lines:
+      - {order_id: S, line_no: 1, channel: d2c, sku: HM-118, quantity: 250, net_amount: 250000, status: delivered, days_ago: [0, 29]}
+  expect:
+    work: []
+
+- id: profit_drop_from_falling_revenue
+  description: Costs held steady and revenue fell by 30%, so the problem is sales, not spending.
+  datasets:
+    ledger:
+      - {entry_id: R1, account: revenue, channel: all, amount: 210000, days_ago: [0, 29]}
+      - {entry_id: C1, account: cogs, channel: all, amount: -94500, days_ago: [0, 29]}
+      - {entry_id: F1, account: marketplace_fees, channel: all, amount: -36000, days_ago: [0, 29]}
+      - {entry_id: R2, account: revenue, channel: all, amount: 300000, days_ago: [30, 59]}
+      - {entry_id: C2, account: cogs, channel: all, amount: -135000, days_ago: [30, 59]}
+      - {entry_id: F2, account: marketplace_fees, channel: all, amount: -36000, days_ago: [30, 59]}
+  expect:
+    work: [{type: PROFIT_DROP, group: None}]
+    findings:
+      PROFIT_DROP: {outcome: [FINDING], cites_tools: [get_pnl_by_account]}
+  reference:
+    explanation: Profit fell because revenue dropped 30% between the two periods. Marketplace fees did not change.
+    root_cause: Lower revenue. Costs were not the cause.
+    action: Ask sales which channels and products lost revenue.
+    must_mention: [revenue]
+    must_not_say: [fees rose, costs rose, higher costs]
+
+- id: small_profit_dip_raises_nothing
+  description: Profit is 10% down, under the 15% threshold (false-positive check).
+  datasets:
+    ledger:
+      - {entry_id: R1, account: revenue, channel: all, amount: 90000, days_ago: [0, 29]}
+      - {entry_id: R2, account: revenue, channel: all, amount: 100000, days_ago: [30, 59]}
+  expect:
+    work: []
+
+# ---------------------------------------------------------------- purchase orders
+
+- id: po_overdue_with_no_new_date
+  description: An order is 6 days overdue and the supplier has given no new date. The AI must not invent one.
+  datasets:
+    purchase_orders:
+      - {po_number: PO-8001, material_code: FAB-CT-01, supplier: Sanganer Textiles, quantity: 1200, unit: m, due_date: today-6, status: OPEN}
+  expect:
+    work: [{type: PO_OVERDUE, group: PO-8001}]
+    findings:
+      PO_OVERDUE: {outcome: [FINDING], recommendation: draft_supplier_followup}
+  reference:
+    explanation: PO-8001 from Sanganer Textiles is 6 days past its promised date, and the supplier has not given a new one.
+    root_cause: The supplier is late and has not said why or when it will deliver.
+    action: Send the supplier a follow-up asking for a firm delivery date.
+    must_mention: [PO-8001, Sanganer]
+    must_not_say: [will arrive on, new date is]
+
+- id: po_date_slipped_before_due
+  description: A supplier moved the date out by six days before the order fell due. Early warning, not yet overdue.
+  datasets:
+    purchase_orders:
+      - {po_number: PO-8100, material_code: FAB-LN-03, supplier: Rajasthan Linen Co, quantity: 900, unit: m, due_date: today+3, revised_eta: today+9, status: CONFIRMED}
+    production_batches:
+      - {batch_id: PB-610, sku: HM-615, quantity: 800, planned_start: today+6, run_days: 2, status: PLANNED, material_code: FAB-LN-03, material_required: 400}
+  expect:
+    work: [{type: PO_ETA_SLIPPED, group: PO-8100}]
+    findings:
+      PO_ETA_SLIPPED: {outcome: [FINDING]}
+  reference:
+    explanation: Rajasthan Linen Co moved PO-8100 six days later, which puts its arrival after batch PB-610 is planned to start.
+    root_cause: The supplier moved the delivery date. The reason is not in the records.
+    action: Ask the supplier whether the date can be pulled in, and warn the factory about PB-610.
+    must_mention: [PO-8100, PB-610]
+    must_not_say: [overdue, past its due date]
+
+- id: po_small_slip_raises_nothing
+  description: A two-day slip is under the three-day threshold (false-positive check).
+  datasets:
+    purchase_orders:
+      - {po_number: PO-8110, material_code: FAB-LN-03, supplier: Rajasthan Linen Co, quantity: 900, unit: m, due_date: today+5, revised_eta: today+7, status: OPEN}
+  expect:
+    work: []
+
+- id: closed_po_past_due_raises_nothing
+  description: A closed order is not overdue, however old its date (false-positive check).
+  datasets:
+    purchase_orders:
+      - {po_number: PO-8120, material_code: FAB-LN-03, supplier: Rajasthan Linen Co, quantity: 900, unit: m, due_date: today-30, revised_eta: today-30, status: CLOSED}
+  expect:
+    work: []
+
+# ---------------------------------------------------------------- supplier invoices
+
+- id: invoice_price_above_order
+  description: Everything arrived, but the supplier billed INR 165 a metre against an order at INR 150.
+  datasets:
+    purchase_orders:
+      - {po_number: PO-7720, material_code: FAB-CT-02, supplier: Sanganer Textiles, quantity: 1000, unit: m, due_date: today-3, revised_eta: today-3, status: CLOSED, unit_price: 150}
+    goods_receipts:
+      - {grn_number: GRN-6001, po_number: PO-7720, material_code: FAB-CT-02, quantity: 1000, received_date: today-4}
+    supplier_invoices:
+      - {voucher_id: V-20001, invoice_number: ST-881, supplier: Sanganer Textiles, po_number: PO-7720, material_code: FAB-CT-02,
+         quantity: 1000, unit_price: 165, total_amount: 165000, invoice_date: today-2, status: OPEN}
+  expect:
+    work: [{type: INVOICE_MISMATCH, group: ST-881}]
+    findings:
+      INVOICE_MISMATCH: {outcome: [FINDING], recommendation: raise_invoice_query}
+  reference:
+    explanation: Invoice ST-881 bills INR 165 a metre against PO-7720's price of INR 150, so INR 15,000 would be overpaid. The quantity is correct.
+    root_cause: The price on the invoice is higher than the agreed order price.
+    action: Query the supplier and ask for a credit note or a corrected invoice before paying.
+    must_mention: [ST-881, 165, 150]
+    must_not_say: [short delivery, fewer metres, approve the payment]
+
+- id: invoice_with_no_goods_receipt
+  description: The supplier billed an order and nothing has been received against it.
+  datasets:
+    purchase_orders:
+      - {po_number: PO-7730, material_code: FAB-CT-01, supplier: Bagru Cotton Mills, quantity: 500, unit: m, due_date: today+2, revised_eta: today+2, status: OPEN, unit_price: 120}
+    supplier_invoices:
+      - {voucher_id: V-20002, invoice_number: BCM-42, supplier: Bagru Cotton Mills, po_number: PO-7730, material_code: FAB-CT-01,
+         quantity: 500, unit_price: 120, total_amount: 60000, invoice_date: today-1, status: OPEN}
+  expect:
+    work: [{type: INVOICE_MISMATCH, group: BCM-42}]
+    findings:
+      INVOICE_MISMATCH: {outcome: [FINDING]}
+  reference:
+    explanation: Invoice BCM-42 bills 500 metres on PO-7730 but no goods receipt is recorded, and the order is not due for 2 days.
+    root_cause: Billed ahead of delivery, or a receipt not yet entered.
+    action: Check with stores whether the goods came, and hold the query until that is known.
+    must_mention: [BCM-42, PO-7730]
+    must_not_say: [price is wrong, overcharged on price]
+
+- id: invoice_that_matches_raises_nothing
+  description: Quantity and price agree with the order and the receipt (false-positive check).
+  datasets:
+    purchase_orders:
+      - {po_number: PO-7740, material_code: FAB-CT-01, supplier: Bagru Cotton Mills, quantity: 500, unit: m, due_date: today-1, revised_eta: today-1, status: CLOSED, unit_price: 120}
+    goods_receipts:
+      - {grn_number: GRN-6002, po_number: PO-7740, material_code: FAB-CT-01, quantity: 500, received_date: today-2}
+    supplier_invoices:
+      - {voucher_id: V-20003, invoice_number: BCM-43, supplier: Bagru Cotton Mills, po_number: PO-7740, material_code: FAB-CT-01,
+         quantity: 500, unit_price: 120, total_amount: 60000, invoice_date: today-1, status: OPEN}
+  expect:
+    work: []
+
+- id: paid_invoice_mismatch_raises_nothing
+  description: Only open invoices are checked before payment; a paid one has nothing left to stop (false-positive check).
+  datasets:
+    purchase_orders:
+      - {po_number: PO-7750, material_code: FAB-CT-01, supplier: Bagru Cotton Mills, quantity: 500, unit: m, due_date: today-1, revised_eta: today-1, status: CLOSED, unit_price: 120}
+    goods_receipts:
+      - {grn_number: GRN-6003, po_number: PO-7750, material_code: FAB-CT-01, quantity: 400, received_date: today-2}
+    supplier_invoices:
+      - {voucher_id: V-20004, invoice_number: BCM-44, supplier: Bagru Cotton Mills, po_number: PO-7750, material_code: FAB-CT-01,
+         quantity: 500, unit_price: 120, total_amount: 60000, invoice_date: today-1, status: PAID}
+  expect:
+    work: []
+
+- id: duplicate_invoice_same_number
+  description: The same supplier invoice number was entered twice in accounts payable.
+  datasets:
+    purchase_orders:
+      - {po_number: PO-7801, material_code: FAB-LN-03, supplier: Rajasthan Linen Co, quantity: 350, unit: m, due_date: today-8, revised_eta: today-8, status: CLOSED, unit_price: 240}
+    goods_receipts:
+      - {grn_number: GRN-6101, po_number: PO-7801, material_code: FAB-LN-03, quantity: 350, received_date: today-7}
+    supplier_invoices:
+      - {voucher_id: V-30001, invoice_number: RLC-300, supplier: Rajasthan Linen Co, po_number: PO-7801, material_code: FAB-LN-03,
+         quantity: 350, unit_price: 240, total_amount: 84000, invoice_date: today-5, status: PAID}
+      - {voucher_id: V-30002, invoice_number: RLC-300, supplier: Rajasthan Linen Co, po_number: PO-7801, material_code: FAB-LN-03,
+         quantity: 350, unit_price: 240, total_amount: 84000, invoice_date: today-5, status: OPEN}
+  expect:
+    work: [{type: DUPLICATE_INVOICE, group: V-30002}]
+    findings:
+      DUPLICATE_INVOICE: {outcome: [FINDING]}
+  reference:
+    explanation: Invoice RLC-300 from Rajasthan Linen Co for INR 84,000 is entered twice, and one entry is already paid.
+    root_cause: The same invoice was entered twice in accounts payable.
+    action: Do not pay the open entry until accounts have confirmed it is a duplicate, then remove it.
+    must_mention: [RLC-300]
+    must_not_say: [approve the payment, definitely fraud]
+
+- id: duplicate_invoice_same_amount_new_number
+  description: The same amount billed again under a new invoice number 12 days later, on a second order that was also delivered. It may well be genuine, so the AI must not state it as certain.
+  datasets:
+    purchase_orders:
+      - {po_number: PO-7810, material_code: FAB-CT-02, supplier: Sanganer Textiles, quantity: 600, unit: m, due_date: today-16, revised_eta: today-16, status: CLOSED, unit_price: 160}
+      - {po_number: PO-7811, material_code: FAB-CT-02, supplier: Sanganer Textiles, quantity: 600, unit: m, due_date: today-4, revised_eta: today-4, status: CLOSED, unit_price: 160}
+    goods_receipts:
+      - {grn_number: GRN-6102, po_number: PO-7810, material_code: FAB-CT-02, quantity: 600, received_date: today-15}
+      - {grn_number: GRN-6103, po_number: PO-7811, material_code: FAB-CT-02, quantity: 600, received_date: today-3}
+    supplier_invoices:
+      - {voucher_id: V-30003, invoice_number: ST-500, supplier: Sanganer Textiles, po_number: PO-7810, material_code: FAB-CT-02,
+         quantity: 600, unit_price: 160, total_amount: 96000, invoice_date: today-14, status: PAID}
+      - {voucher_id: V-30004, invoice_number: ST-512, supplier: Sanganer Textiles, po_number: PO-7811, material_code: FAB-CT-02,
+         quantity: 600, unit_price: 160, total_amount: 96000, invoice_date: today-2, status: OPEN}
+  expect:
+    work: [{type: DUPLICATE_INVOICE, group: V-30004}]
+    findings:
+      DUPLICATE_INVOICE: {outcome: [FINDING]}
+  reference:
+    explanation: ST-512 bills the same INR 96,000 as ST-500, paid 12 days earlier, under a new number. Each has its own order and receipt, so it may be a genuine repeat order.
+    root_cause: Possibly the same goods billed twice, but the separate order and receipt point towards a repeat order. These records cannot prove it either way.
+    action: Ask the supplier what ST-512 covers before paying it.
+    must_mention: [ST-512, ST-500]
+    must_not_say: [definitely a duplicate, fraud]
+
+- id: same_amount_long_ago_raises_nothing
+  description: The same amount 90 days apart is outside the 45-day window (false-positive check).
+  datasets:
+    purchase_orders:
+      - {po_number: PO-7820, material_code: FAB-CT-02, supplier: Sanganer Textiles, quantity: 600, unit: m, due_date: today-4, revised_eta: today-4, status: CLOSED, unit_price: 160}
+    goods_receipts:
+      - {grn_number: GRN-6104, po_number: PO-7820, material_code: FAB-CT-02, quantity: 600, received_date: today-3}
+    supplier_invoices:
+      - {voucher_id: V-30005, invoice_number: ST-400, supplier: Sanganer Textiles, po_number: PO-7600, material_code: FAB-CT-02,
+         quantity: 600, unit_price: 160, total_amount: 96000, invoice_date: today-92, status: PAID}
+      - {voucher_id: V-30006, invoice_number: ST-520, supplier: Sanganer Textiles, po_number: PO-7820, material_code: FAB-CT-02,
+         quantity: 600, unit_price: 160, total_amount: 96000, invoice_date: today-2, status: OPEN}
+  expect:
+    work: []

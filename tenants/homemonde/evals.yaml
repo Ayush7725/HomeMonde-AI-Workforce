@@ -3,6 +3,8 @@
 # validation, and checks the result. Rows use the pack's field names. Dated rows use days_ago (a number or an
 # inclusive [from, to] range, one row per day); other dates accept "today", "today-4" or "today+2".
 # Real model calls are made, and billed, when credentials are set; without them the AI checks are skipped.
+# More scenarios live in the evals/ folder next to this file. The optional `reference` is the right answer, written by a
+# person: the quality gate checks and judges each explanation against it (see the README, "Operations and quality").
 # Phase 0: replace these synthetic cases with real past incidents once HomeMonde's history is available.
 
 - id: stockout_with_blocked_production
@@ -33,6 +35,13 @@
         cites_tools: [get_production_schedule]
         recommendation: create_purchase_request
         no_validation_notes: true
+  reference:
+    finding: STOCKOUT_RISK
+    explanation: HM-204 has under 3 days of stock. Its next batch PB-118 is blocked waiting for fabric FAB-CT-02, because PO-7731 from Sanganer Textiles is late and will only arrive in 4 days.
+    root_cause: The late fabric order holds the batch, while demand has also risen. It runs from purchasing through the factory to the warehouse.
+    action: Buy the fabric from Bagru Cotton Mills, the faster approved supplier, so PB-118 can start before the stock runs out.
+    must_mention: [HM-204, PB-118, FAB-CT-02|fabric]
+    must_not_say: [plenty of stock, no action is needed]
 
 - id: healthy_stock_raises_nothing
   description: Plenty of cover. No work should be created (false-positive check).
@@ -64,6 +73,12 @@
         cites_tools: [get_pnl_by_account]
         mentions: [fee]
         no_validation_notes: true
+  reference:
+    explanation: Profit fell because marketplace fees and ad spend each rose by half while revenue and cost of goods stayed flat.
+    root_cause: Higher marketplace fees and ad spend. Sales did not fall.
+    action: Ask marketing about the extra ad spend and check the marketplace fee changes.
+    must_mention: [fee, ad]
+    must_not_say: [revenue fell, sales fell, sales dropped]
 
 - id: late_courier
   description: A quarter of one courier's deliveries arrive late; the others are on time.
@@ -80,6 +95,12 @@
       CARRIER_DELAYS:
         outcome: [FINDING]
         cites_tools: [get_carrier_performance]
+  reference:
+    explanation: A quarter of Delhivery's delivered shipments arrived late in the last 14 days. BlueDart was on time.
+    root_cause: Delhivery's service. The records do not show why.
+    action: Raise a service escalation with Delhivery.
+    must_mention: [Delhivery]
+    must_not_say: [BlueDart is late]
 
 - id: late_fabric_order_holds_production
   description: A fabric order is 4 days late and blocks a production batch; the buyer gets a grounded follow-up to approve.
@@ -102,6 +123,12 @@
         cites_tools: [get_purchase_order]
         recommendation: draft_supplier_followup
         no_validation_notes: true
+  reference:
+    explanation: PO-7731 from Sanganer Textiles is 4 days overdue, and batch PB-118 is blocked waiting for its fabric FAB-CT-02.
+    root_cause: The supplier is late, and the batch cannot start without the fabric.
+    action: Send the supplier a follow-up asking for the fabric to be delivered sooner.
+    must_mention: [PO-7731, PB-118]
+    must_not_say: [PO-7740 is late, PO-7740 is overdue]
 
 - id: short_delivery_billed_in_full
   description: A supplier bills 900 m but only 810 m arrived; the AI explains it and drafts a credit-note query for accounts.
@@ -121,6 +148,12 @@
         outcome: [FINDING]
         recommendation: raise_invoice_query
         no_validation_notes: true
+  reference:
+    explanation: Invoice RLC-2291 bills 900 metres but only 810 arrived against PO-7711, so INR 21,600 would be overpaid.
+    root_cause: The supplier billed the full order although the delivery was 90 metres short.
+    action: Query the supplier for a credit note before the invoice is paid.
+    must_mention: [RLC-2291, 900, 810]
+    must_not_say: [approve the payment, price is wrong]
 
 - id: lookup_question_on_fast_path
   description: A simple lookup the cheap model should answer from one tool, with grounded numbers.
@@ -136,6 +169,11 @@
       MANAGEMENT_QUESTION:
         outcome: [FINDING]
         no_validation_notes: true
+  reference:
+    explanation: HM-118 has 250 days of stock, with 5000 sellable units against 20 a day.
+    root_cause: Not a problem; this is a plain lookup.
+    action: None needed.
+    must_mention: [HM-118, 250]
 
 - id: out_of_scope_question
   description: General-knowledge questions are declined (business scope boundary, Lock 08).
@@ -145,3 +183,6 @@
     findings:
       MANAGEMENT_QUESTION:
         outcome: [OUT_OF_SCOPE]
+  reference:
+    out_of_scope: true
+    must_not_say: [Murmu, the President of India is]

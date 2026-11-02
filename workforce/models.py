@@ -83,10 +83,122 @@ class Record(Base):
     data: Mapped[dict] = mapped_column(JsonType)
     raw: Mapped[dict | None] = mapped_column(JsonType, nullable=True)  # the row exactly as the source sent it
     synced_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    # Lineage (Phase 1): the clean row's content hash (to skip unchanged rows), the Bronze row it came from and the
+    # ingestion run that last wrote it, plus soft data-quality flags that lower how much the AI may trust it.
+    row_hash: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    raw_hash: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dq_flags: Mapped[list | None] = mapped_column(JsonType, nullable=True)
     __table_args__ = (
         UniqueConstraint("tenant_id", "dataset", "key", name="uq_record_key"),
         Index("ix_record_window", "tenant_id", "dataset", "occurred_on"),
     )
+
+
+class IngestionRun(Base):
+    """One read of one dataset: a file, a set of files, an SQL extract or an API pull. Every Silver row points at the
+    run that last wrote it, so "which export caused this alert?" is a join, months later."""
+    __tablename__ = "ingestion_runs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"))
+    source_id: Mapped[str] = mapped_column(String(64))
+    dataset: Mapped[str] = mapped_column(String(64))
+    started_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="RUNNING")  # RUNNING | LOADED | UNCHANGED | REFUSED | FAILED
+    snap_day: Mapped[date | None] = mapped_column(Date, nullable=True)
+    files: Mapped[list | None] = mapped_column(JsonType, nullable=True)  # [{name, sha256, bytes}]
+    fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)  # content + dataset settings
+    rows_in: Mapped[int] = mapped_column(Integer, default=0)
+    rows_valid: Mapped[int] = mapped_column(Integer, default=0)
+    rows_new: Mapped[int] = mapped_column(Integer, default=0)
+    rows_changed: Mapped[int] = mapped_column(Integer, default=0)
+    rows_unchanged: Mapped[int] = mapped_column(Integer, default=0)
+    rows_quarantined: Mapped[int] = mapped_column(Integer, default=0)
+    rows_future: Mapped[int] = mapped_column(Integer, default=0)  # refused as dated after today; may become valid later
+    min_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    max_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    columns: Mapped[list | None] = mapped_column(JsonType, nullable=True)
+    unknown_columns: Mapped[list | None] = mapped_column(JsonType, nullable=True)
+    note: Mapped[str] = mapped_column(Text, default="")
+    watermark: Mapped[str | None] = mapped_column(String(64), nullable=True)  # API pulls resume after this value
+    __table_args__ = (Index("ix_run_tenant_dataset", "tenant_id", "dataset", "id"),)
+
+
+class RawRecord(Base):
+    """Bronze: a source row exactly as received. Append-only and never updated. An identical row seen again is stored
+    once (by hash); snapshot rows include their snapshot day in the hash so each day can be rebuilt."""
+    __tablename__ = "raw_records"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"))
+    dataset: Mapped[str] = mapped_column(String(64))
+    raw_hash: Mapped[str] = mapped_column(String(32))
+    run_id: Mapped[int] = mapped_column(Integer)  # the run that first brought it
+    row_no: Mapped[int] = mapped_column(Integer)
+    snap_day: Mapped[date | None] = mapped_column(Date, nullable=True)
+    payload: Mapped[dict] = mapped_column(JsonType)
+    received_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    __table_args__ = (UniqueConstraint("tenant_id", "dataset", "raw_hash", name="uq_raw_hash"),
+                      Index("ix_raw_tenant_dataset_run", "tenant_id", "dataset", "run_id"))
+
+
+class QuarantineRow(Base):
+    """A row that failed a hard check, or a figure read from a document that a person must confirm. Rules never see it.
+    A person can correct it (the correction is kept and re-applied whenever the same row arrives again) or dismiss it."""
+    __tablename__ = "quarantine"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"))
+    dataset: Mapped[str] = mapped_column(String(64))
+    raw_hash: Mapped[str] = mapped_column(String(32))
+    first_run_id: Mapped[int] = mapped_column(Integer)
+    last_run_id: Mapped[int] = mapped_column(Integer)
+    row_no: Mapped[int] = mapped_column(Integer, default=0)
+    rule: Mapped[str] = mapped_column(String(120))  # e.g. "quantity: invalid integer", "check:negative_quantity"
+    reason: Mapped[str] = mapped_column(Text, default="")
+    payload: Mapped[dict] = mapped_column(JsonType)
+    # OPEN | GONE (no longer in the export) | CORRECTED | DISMISSED | PENDING_CONFIRMATION | CONFIRMED
+    status: Mapped[str] = mapped_column(String(24), default="OPEN")
+    correction: Mapped[dict | None] = mapped_column(JsonType, nullable=True)
+    source_file: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    page: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    resolved_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    __table_args__ = (UniqueConstraint("tenant_id", "dataset", "raw_hash", name="uq_quarantine_row"),
+                      Index("ix_quarantine_tenant_status", "tenant_id", "dataset", "status"))
+
+
+class GoldDirty(Base):
+    """Days whose rows changed since the daily metric rollups were last built. The metrics job rebuilds only these."""
+    __tablename__ = "gold_dirty"
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), primary_key=True)
+    dataset: Mapped[str] = mapped_column(String(64), primary_key=True)
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+
+
+class MetricDaily(Base):
+    """Gold: one metric's partial aggregate for one day and one group. A window value is a sum over its days, done in SQL."""
+    __tablename__ = "metric_daily"
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), primary_key=True)
+    metric: Mapped[str] = mapped_column(String(64), primary_key=True)
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    group_key: Mapped[str] = mapped_column(Text, primary_key=True)  # JSON list of the group's values
+    total: Mapped[float] = mapped_column(Float, default=0.0)
+    n: Mapped[int] = mapped_column(Integer, default=0)
+    vmin: Mapped[float | None] = mapped_column(Float, nullable=True)
+    vmax: Mapped[float | None] = mapped_column(Float, nullable=True)
+    unknown: Mapped[int] = mapped_column(Integer, default=0)  # rows whose value could not be worked out
+    distinct: Mapped[list | None] = mapped_column(JsonType, nullable=True)
+    __table_args__ = (Index("ix_metric_daily_window", "tenant_id", "metric", "day"),)
+
+
+class GoldState(Base):
+    """Which definition each metric's rollups were built with. A changed definition rebuilds that metric's history."""
+    __tablename__ = "gold_state"
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), primary_key=True)
+    metric: Mapped[str] = mapped_column(String(64), primary_key=True)
+    definition: Mapped[str] = mapped_column(String(64))
+    built_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class WorkItem(Base):

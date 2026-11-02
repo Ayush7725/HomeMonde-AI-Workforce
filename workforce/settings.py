@@ -29,6 +29,13 @@ class Settings(BaseSettings):
     # Encrypts model API keys that owners enter in the panel. Without it, keys can only come from the environment.
     secret_key: str = ""
 
+    # Raw API responses and uploaded files are kept here (content-addressed) when set; Bronze rows are always in the DB.
+    archive_dir: str = ""
+    # Where files people upload in the app are placed for their dataset to read (one folder per company inside it).
+    inbox_dir: str = ""
+    # Row-level security in Postgres (each request and job sees only its company's rows). See docs/SECURITY.md.
+    rls: bool = False
+
     @property
     def tenant_slugs(self) -> list[str]:
         return [s.strip() for s in self.tenants.split(",") if s.strip()]

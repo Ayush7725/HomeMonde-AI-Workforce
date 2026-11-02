@@ -1,0 +1,71 @@
+{
+  "passed": false,
+  "database": "sqlite",
+  "day1_seconds": 362.3,
+  "day2_seconds": 659.7,
+  "day1": {
+    "alerts_expected": 90,
+    "alerts_found": 60,
+    "missed": [
+      "DUPLICATE_INVOICE:VCH-102391",
+      "DUPLICATE_INVOICE:VCH-102397",
+      "DUPLICATE_INVOICE:VCH-102435",
+      "DUPLICATE_INVOICE:VCH-102442",
+      "INVOICE_MISMATCH:VCH-102258",
+      "INVOICE_MISMATCH:VCH-102269",
+      "INVOICE_MISMATCH:VCH-102354",
+      "INVOICE_MISMATCH:VCH-102472",
+      "INVOICE_MISMATCH:VCH-102501",
+      "INVOICE_MISMATCH:VCH-102528",
+      "PROFIT_DROP:company",
+      "STOCKOUT_RISK:HMBS-8323-RED-90x100",
+      "STOCKOUT_RISK:HMBS-8634-TEA-90x108",
+      "STOCKOUT_RISK:HMBS-9427-IND-60x90",
+      "STOCKOUT_RISK:HMCF-2144-QN",
+      "STOCKOUT_RISK:HMCF-6553-DB",
+      "STOCKOUT_RISK:HMCF-7194-QN",
+      "STOCKOUT_RISK:HMCF-9987-KG",
+      "STOCKOUT_RISK:HMCR_007B",
+      "STOCKOUT_RISK:HMCR_584A",
+      "STOCKOUT_RISK:HMCR_769D",
+      "STOCKOUT_RISK:HMCR_991B",
+      "STOCKOUT_RISK:HMMP-376-72x48-WHT",
+      "STOCKOUT_RISK:HMMP-726-75x72-LAV",
+      "STOCKOUT_RISK:HMMP-761-78x60-BLU",
+      "STOCKOUT_RISK:HMMP-84x78-BEI",
+      "STOCKOUT_RISK:HMTL-091-NPK-13x19",
+      "STOCKOUT_RISK:HMTL-193-RNR-60x120",
+      "STOCKOUT_RISK:HMTL-614-RNR-13x19",
+      "STOCKOUT_RISK:HMTL-772-RNR-60x90"
+    ],
+    "traps": 26,
+    "traps_quiet": 26,
+    "traps_fired": [],
+    "false_alarms": [
+      "PROFIT_DROP:None"
+    ]
+  },
+  "day2": {
+    "should_close": 14,
+    "closed": 14,
+    "still_open_wrongly": [],
+    "should_stay_open": 76,
+    "stayed_open": 65,
+    "closed_wrongly": [
+      "DUPLICATE_INVOICE:VCH-102391",
+      "DUPLICATE_INVOICE:VCH-102397",
+      "DUPLICATE_INVOICE:VCH-102435",
+      "DUPLICATE_INVOICE:VCH-102442",
+      "INVOICE_MISMATCH:VCH-102258",
+      "INVOICE_MISMATCH:VCH-102269",
+      "INVOICE_MISMATCH:VCH-102354",
+      "INVOICE_MISMATCH:VCH-102472",
+      "INVOICE_MISMATCH:VCH-102501",
+      "INVOICE_MISMATCH:VCH-102528",
+      "PROFIT_DROP:company"
+    ],
+    "new_expected": 4,
+    "new_found": 4,
+    "new_missed": []
+  }
+}

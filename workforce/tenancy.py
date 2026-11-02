@@ -177,11 +177,58 @@ class FieldSpec(Strict):
     sensitive: bool = False  # never sent to the LLM
     format: str | None = None  # date format when not ISO, e.g. "%d/%m/%Y" or "%m/%d/%Y"
     default: str | int | float | bool | None = None  # used when the cell is blank, e.g. reserved: 0
+    # Other names the same column has had or may get ("Item SKU", "seller-sku"). A renamed column is read and noted.
+    aliases: list[str] = []
+    # Hard checks: a value outside these is a bad row (quarantined), never a quietly wrong total.
+    min: float | None = None
+    max: float | None = None
+    allowed: list[str] | None = None  # for text fields, compared case-insensitively
+
+
+class CheckSpec(Strict):
+    """A data-quality rule over one row. `when` is an expression over the row's numeric fields (and days_until_<date>)
+    that is TRUE when the row is wrong. Hard: the row is quarantined. Soft: it is kept, flagged, and lowers trust."""
+    id: str = Field(pattern=ID)
+    when: str
+    severity: Literal["hard", "soft"] = "soft"
+    message: str = ""
+    version: str = "1.0"
+
+    @model_validator(mode="after")
+    def _check(self):
+        expr.parse(self.when)
+        return self
+
+
+class MoneySpec(Strict):
+    """Amount fields that may be in another currency. They are converted to the company currency at the transaction's
+    date; the original amount and currency are kept beside them. No rate means unknown, never a guessed conversion."""
+    fields: list[str]
+    currency_field: str | None = None  # column holding each row's currency (e.g. Amazon's 'currency')
+    currency: str | None = None  # or: every row of this dataset is in this currency (e.g. the US tracker in USD)
+
+    @model_validator(mode="after")
+    def _check(self):
+        if bool(self.currency_field) == bool(self.currency):
+            raise ValueError("money needs exactly one of currency_field or currency")
+        return self
+
+
+class FxConfig(Strict):
+    """Exchange rates into the company currency: a dataset of (currency, date, rate) rows and/or fixed rates."""
+    dataset: str | None = None
+    currency_field: str = "currency"
+    date_field: str = "rate_date"
+    rate_field: str = "rate"  # company-currency units per one unit of the other currency
+    static: dict[str, float] = {}
+    max_age_days: int = Field(7, ge=0, le=60)  # use the newest rate at most this many days before the transaction
 
 
 class SourceConfig(Strict):
-    type: Literal["csv", "sql"]
-    location: str  # directory for csv, SQLAlchemy URL for sql; may reference ${ENV}
+    type: Literal["csv", "sql", "excel", "api"]
+    location: str = ""  # directory for csv/excel files, SQLAlchemy URL for sql; may reference ${ENV}
+    preset: str | None = None  # api only: rest | shopify | shiprocket | amazon_sp | unicommerce | meta_ads
+    options: dict[str, str | int | float | bool | list | dict] = {}  # api only; secrets as ${ENV} references
     schedule_minutes: int = Field(30, ge=1)
     label: str = ""
     delimiter: str = Field(",", min_length=1, max_length=1)  # csv only
@@ -213,6 +260,16 @@ class DatasetConfig(Strict):
     max_data_age_days: int | None = Field(None, ge=0)
     signs: SignRule | None = None
     fields: dict[str, FieldSpec]
+    checks: list[CheckSpec] = []
+    money: MoneySpec | None = None
+    ignore_columns: list[str] = []  # columns known to be in the export and deliberately not read
+    # excel only: which sheets (names or patterns such as "*-25"; default: all) and which row holds the header
+    # (1-based; default: found automatically as the first row naming the required columns).
+    sheets: list[str] = []
+    header_row: int | None = Field(None, ge=1)
+    # api only: extra query parameters, and whether each pull asks only for what changed since the last good one
+    params: dict[str, str | int | float | bool] = {}
+    incremental: bool = False
 
     @model_validator(mode="after")
     def _check(self):
@@ -225,6 +282,12 @@ class DatasetConfig(Strict):
             raise ValueError("snapshot datasets are dated by sync date; remove date_field")
         if self.max_data_age_days is not None and not self.date_field:
             raise ValueError("max_data_age_days needs a date_field")
+        if self.money:
+            bad = [f for f in self.money.fields if f not in self.fields or self.fields[f].type != "number"]
+            if self.money.currency_field and self.money.currency_field not in self.fields:
+                bad.append(self.money.currency_field)
+            if bad:
+                raise ValueError(f"money fields must be declared number fields: {bad}")
         return self
 
 
@@ -506,6 +569,7 @@ class TenantConfig(Strict):
     reports: ReportsConfig = ReportsConfig()
     home: HomeConfig = HomeConfig()
     notify: NotifyConfig = NotifyConfig()
+    fx: FxConfig | None = None
     layout: LayoutConfig
 
     @model_validator(mode="after")
@@ -518,6 +582,12 @@ class TenantConfig(Strict):
         for name, d in self.datasets.items():
             if d.source not in self.sources:
                 errs.append(f"dataset {name}: unknown source {d.source}")
+            elif self.sources[d.source].type == "api" and not self.sources[d.source].preset:
+                errs.append(f"source {d.source}: api sources need a preset")
+            if d.money and self.fx is None:
+                errs.append(f"dataset {name}: money fields need an fx section in the pack")
+        if self.fx and self.fx.dataset and self.fx.dataset not in self.datasets:
+            errs.append(f"fx: unknown dataset {self.fx.dataset}")
         for name, m in self.metrics.items():
             if m.dataset:
                 ds = self.datasets.get(m.dataset)

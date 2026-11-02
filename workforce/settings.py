@@ -33,8 +33,6 @@ class Settings(BaseSettings):
 
     # Raw API responses and uploaded files are kept here (content-addressed) when set; Bronze rows are always in the DB.
     archive_dir: str = ""
-    # Where files people upload in the app are placed for their dataset to read (one folder per company inside it).
-    inbox_dir: str = ""
     # Row-level security in Postgres (each request and job sees only its company's rows). See docs/SECURITY.md.
     rls: bool = False
 

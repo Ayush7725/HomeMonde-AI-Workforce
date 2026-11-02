@@ -49,6 +49,7 @@ def upgrade():
     sa.Column('rows_unchanged', sa.Integer(), nullable=False),
     sa.Column('rows_quarantined', sa.Integer(), nullable=False),
     sa.Column('rows_future', sa.Integer(), nullable=False),
+    sa.Column('rows_flagged', sa.Integer(), nullable=False),
     sa.Column('min_date', sa.Date(), nullable=True),
     sa.Column('max_date', sa.Date(), nullable=True),
     sa.Column('columns', sa.JSON().with_variant(postgresql.JSONB(astext_type=sa.Text()), 'postgresql'), nullable=True),

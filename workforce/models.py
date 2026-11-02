@@ -116,6 +116,7 @@ class IngestionRun(Base):
     rows_unchanged: Mapped[int] = mapped_column(Integer, default=0)
     rows_quarantined: Mapped[int] = mapped_column(Integer, default=0)
     rows_future: Mapped[int] = mapped_column(Integer, default=0)  # refused as dated after today; may become valid later
+    rows_flagged: Mapped[int] = mapped_column(Integer, default=0)  # kept, but with a soft data-quality flag
     min_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     max_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     columns: Mapped[list | None] = mapped_column(JsonType, nullable=True)

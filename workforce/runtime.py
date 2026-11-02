@@ -503,6 +503,29 @@ def _check_facts(c: dict, currency: str) -> list[str]:
     return out
 
 
+def _apply_data_flags(db: Session, cfg: TenantConfig, item: WorkItem, finding: dict) -> None:
+    """Rows kept with a soft data-quality flag lower how far a finding built on them may be trusted: never CONFIRMED."""
+    rule = next((r for r in cfg.rules if r.id == item.rule_id), None)
+    if rule is None:
+        return
+    from .models import IngestionRun
+    from .rules import rule_datasets
+    flagged = {}
+    for name in rule_datasets(cfg, rule):
+        run = db.execute(select(IngestionRun.rows_flagged).where(
+            IngestionRun.tenant_id == cfg.id, IngestionRun.dataset == name, IngestionRun.status == "LOADED")
+            .order_by(IngestionRun.id.desc()).limit(1)).scalar()
+        if run:
+            flagged[cfg.datasets[name].label] = run
+    if not flagged:
+        return
+    finding["data_flags"] = flagged
+    finding.setdefault("quality_basis", []).append(
+        "Some source rows carry data-quality warnings: " + ", ".join(f"{k} ({v:,})" for k, v in flagged.items()))
+    if finding.get("evidence_quality") == "CONFIRMED":
+        finding["evidence_quality"] = "LIKELY"
+
+
 def _finish(db: Session, cfg: TenantConfig, item: WorkItem, finding: dict, problems: list[str],
             force_status: tuple[str, str] | None = None) -> None:
     if problems:
@@ -518,6 +541,7 @@ def _finish(db: Session, cfg: TenantConfig, item: WorkItem, finding: dict, probl
     if review_gate:
         force_status = ("NEEDS_HUMAN_REVIEW", "HUMAN_REVIEW_REQUIRED")
         basis.append("A person must check this because it is urgent and the evidence is weak")
+    _apply_data_flags(db, cfg, item, finding)
     finding["versions"] = versions.stamp(db, cfg.id, item)
     item.finding = finding
     for s in finding["statements"]:

@@ -18,6 +18,10 @@ ID = r"^[a-z][a-z0-9_]{0,62}$"
 _ENV = re.compile(r"\$\{([A-Z0-9_]+)(?::-([^}]*))?\}")
 
 
+_SECRET_KEY = re.compile(r"(?i)token|secret|password|api_?key")
+_URL_PASSWORD = re.compile(r"://[^/\s:@]+:(?!\$\{)[^@\s]+@")
+
+
 class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -225,7 +229,7 @@ class FxConfig(Strict):
 
 
 class SourceConfig(Strict):
-    type: Literal["csv", "sql", "excel", "api"]
+    type: Literal["csv", "sql", "excel", "api", "documents"]  # documents: rows arrive by upload, after a person confirms them
     location: str = ""  # directory for csv/excel files, SQLAlchemy URL for sql; may reference ${ENV}
     preset: str | None = None  # api only: rest | shopify | shiprocket | amazon_sp | unicommerce | meta_ads
     options: dict[str, str | int | float | bool | list | dict] = {}  # api only; secrets as ${ENV} references
@@ -709,6 +713,12 @@ class TenantConfig(Strict):
         for k in [*self.datasets, *self.metrics, *self.employees, *self.tools, *self.actions, *self.sources, *areas]:
             if not re.match(ID, k):
                 errs.append(f"invalid id '{k}' (lowercase letters, digits, underscore)")
+        for name, src in self.sources.items():
+            for k, v in src.options.items():
+                if _SECRET_KEY.search(k) and isinstance(v, str) and not _ENV.fullmatch(v.strip()):
+                    errs.append(f"source {name}: option '{k}' looks like a secret; use a ${{ENV}} reference, never the value")
+            if _URL_PASSWORD.search(src.location or ""):
+                errs.append(f"source {name}: location contains a secret password; use a ${{ENV}} reference")
         for name, d in self.datasets.items():
             if d.source not in self.sources:
                 errs.append(f"dataset {name}: unknown source {d.source}")

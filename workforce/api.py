@@ -3,11 +3,14 @@ limited to their authorised business areas."""
 import asyncio
 import json
 import logging
+import os
+import tempfile
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -15,10 +18,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import OperationalError
 
-from . import actions, ai_settings, clickup, data, db, delivery, events, expr, health, home, quality, reports, runtime, security, tenancy, work
+from . import actions, ai_settings, clickup, data, datadesk, db, delivery, events, expr, health, home, quality, reports, runtime, security, tenancy, work
 from .db import utcnow
 from .llm import LLM, route_label
-from .models import ActionRecord, Approval, DecisionOutcome, EvalCandidate, EvalResult, Event, Evidence, FindingReview, LlmUsage, Notification, Record, Report, SourceState, User, UserSession, WorkItem
+from .models import QuarantineRow, ActionRecord, Approval, DecisionOutcome, EvalCandidate, EvalResult, Event, Evidence, FindingReview, LlmUsage, Notification, Record, Report, SourceState, User, UserSession, WorkItem
 from .settings import get_settings
 
 log = logging.getLogger("workforce.api")
@@ -335,6 +338,116 @@ def create_app() -> FastAPI:
             except ValueError as e:
                 raise HTTPException(409, str(e)) from None
             return {"ok": True}
+
+    # ------------------------------------------------------------------ data desk
+    class Correction(BaseModel):
+        values: dict = {}
+
+    class Dismissal(BaseModel):
+        reason: str = Field(min_length=3, max_length=500)
+
+    def _desk(fn):
+        try:
+            return fn()
+        except datadesk.DeskError as e:
+            raise HTTPException(e.status, str(e)) from None
+
+    def _dataset_allowed(c: Ctx, dataset: str) -> None:
+        if dataset not in datadesk.visible_datasets(c.cfg, c.areas()):
+            raise HTTPException(404, "Unknown dataset")
+
+    @app.get("/api/data")
+    def data_overview(c: Ctx = Depends(current)):
+        with db.session() as s:
+            return {"datasets": datadesk.summary(s, c.cfg, datadesk.visible_datasets(c.cfg, c.areas()))}
+
+    @app.get("/api/data/quarantine")
+    def data_quarantine(dataset: str | None = None, status: str = "waiting", limit: int = 100, c: Ctx = Depends(current)):
+        names = datadesk.visible_datasets(c.cfg, c.areas())
+        if dataset:
+            _dataset_allowed(c, dataset)
+            names = [dataset]
+        wanted = ("OPEN", "PENDING_CONFIRMATION") if status == "waiting" else (status,)
+        with db.session() as s:
+            q = select(QuarantineRow).where(QuarantineRow.tenant_id == c.cfg.id, QuarantineRow.dataset.in_(names), QuarantineRow.status.in_(wanted))
+            total = s.execute(select(func.count()).select_from(q.subquery())).scalar()
+            rows = s.execute(q.order_by(QuarantineRow.id.desc()).limit(min(max(limit, 1), 500))).scalars().all()
+            return {"total": total, "rows": [datadesk.quarantine_json(c.cfg, r) for r in rows]}
+
+    @app.post("/api/data/quarantine/{qid}/correct")
+    def data_correct(qid: int, body: Correction, c: Ctx = Depends(current)):
+        with db.session() as s:
+            q = _desk(lambda: datadesk.correct(s, c.cfg, qid, s.get(User, c.user.id), body.values, datadesk.visible_datasets(c.cfg, c.areas())))
+            return {"status": q.status}
+
+    @app.post("/api/data/quarantine/{qid}/dismiss")
+    def data_dismiss(qid: int, body: Dismissal, c: Ctx = Depends(current)):
+        with db.session() as s:
+            q = _desk(lambda: datadesk.dismiss(s, c.cfg, qid, s.get(User, c.user.id), body.reason, datadesk.visible_datasets(c.cfg, c.areas())))
+            return {"status": q.status}
+
+    @app.get("/api/data/{dataset}/runs")
+    def data_runs(dataset: str, c: Ctx = Depends(current)):
+        _dataset_allowed(c, dataset)
+        with db.session() as s:
+            return {"runs": datadesk.runs(s, c.cfg, dataset)}
+
+    async def _spool(request: Request) -> Path:
+        """The request body in a private temporary file, refused as soon as it is too large."""
+        fd, name = tempfile.mkstemp(prefix="workforce-upload-")
+        size = 0
+        try:
+            with os.fdopen(fd, "wb") as f:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > datadesk.MAX_UPLOAD:
+                        raise HTTPException(413, "The file is too large")
+                    f.write(chunk)
+        except BaseException:
+            os.unlink(name)
+            raise
+        return Path(name)
+
+    @app.post("/api/data/{dataset}/upload")
+    async def data_upload(dataset: str, filename: str, request: Request, c: Ctx = Depends(current)):
+        _dataset_allowed(c, dataset)
+        path = await _spool(request)
+
+        def work_():
+            def chunks():
+                with path.open("rb") as f:
+                    while chunk := f.read(1 << 20):
+                        yield chunk
+            with db.session() as s:
+                return _desk(lambda: datadesk.upload(s, c.cfg, dataset, filename, chunks(), s.get(User, c.user.id)))
+        try:
+            return await run_in_threadpool(work_)
+        finally:
+            path.unlink(missing_ok=True)
+
+    @app.post("/api/data/{dataset}/document")
+    async def data_document(dataset: str, filename: str, request: Request, c: Ctx = Depends(current)):
+        _dataset_allowed(c, dataset)
+        path = await _spool(request)
+        named = path.with_name(path.name + Path(filename).suffix.lower()[:8])
+        path.rename(named)
+
+        def work_():
+            with db.session() as s:
+                return _desk(lambda: datadesk.ingest_document(s, c.cfg, dataset, named, filename, s.get(User, c.user.id)))
+        try:
+            return await run_in_threadpool(work_)
+        finally:
+            named.unlink(missing_ok=True)
+
+    @app.get("/api/work/{work_id}/lineage")
+    def work_lineage(work_id: str, c: Ctx = Depends(current)):
+        """Which exports produced this alert: the question that must still be answerable six months later."""
+        with db.session() as s:
+            item = s.get(WorkItem, (c.cfg.id, work_id))
+            if item is None or not c.can_see_work(s, item):
+                raise HTTPException(404, "Not found")
+            return {"lineage": datadesk.lineage(s, c.cfg, item)}
 
     # ------------------------------------------------------------------ management questions
     class Question(BaseModel):

@@ -200,6 +200,36 @@ def cmd_verify(a):
     sys.exit(0 if ok else 1)
 
 
+def cmd_replay(a):
+    from datetime import date
+    from . import datadesk, db, tenancy
+    with db.session() as s:
+        cfg = tenancy.register_all(s)[a.tenant]
+        names = [a.dataset] if a.dataset else list(cfg.datasets)
+        for name in names:
+            print(name, datadesk.replay(s, cfg, name, date.fromisoformat(a.since) if a.since else None, a.dry_run))
+        if a.dry_run:
+            s.rollback()
+
+
+def cmd_retention(a):
+    from . import datadesk, db, tenancy
+    keep = dict(p.split("=", 1) for p in (a.keep or []))
+    with db.session() as s:
+        cfg = tenancy.register_all(s)[a.tenant]
+        print(datadesk.archive_old_raw(s, cfg, {k: int(v) for k, v in keep.items()}, a.months, a.apply))
+    if not a.apply:
+        print("nothing removed; add --apply to archive and remove these rows")
+
+
+def cmd_tenant_delete(a):
+    from . import datadesk, db
+    if a.confirm != a.tenant:
+        sys.exit("this deletes every row of the company; pass --confirm with the company id to go ahead")
+    with db.session() as s:
+        print(datadesk.delete_tenant(s, a.tenant))
+
+
 def cmd_bench(a):
     from . import bench
     bench.main(a.rows, a.out, a.database_url, a.keep)
@@ -264,6 +294,22 @@ def main(argv=None):
     v = sub.add_parser("verify-audit", help="verify the tamper-evident audit chain")
     v.add_argument("--tenant", required=True)
     v.set_defaults(fn=cmd_verify)
+    r = sub.add_parser("replay", help="rebuild clean rows from raw data with the current cleaning rules")
+    r.add_argument("--tenant", required=True)
+    r.add_argument("--dataset", help="one dataset; default every dataset")
+    r.add_argument("--since", dest="since", help="only rows dated on or after YYYY-MM-DD")
+    r.add_argument("--dry-run", action="store_true", help="report what would change and change nothing")
+    r.set_defaults(fn=cmd_replay)
+    rt = sub.add_parser("retention", help="archive raw rows older than the retention window (dry run unless --apply)")
+    rt.add_argument("--tenant", required=True)
+    rt.add_argument("--months", type=int, default=36, help="default window, months")
+    rt.add_argument("--keep", action="append", help="per dataset, e.g. marketing_spend=12 (repeatable)")
+    rt.add_argument("--apply", action="store_true")
+    rt.set_defaults(fn=cmd_retention)
+    td = sub.add_parser("tenant-delete", help="delete every row of a company in one transaction")
+    td.add_argument("--tenant", required=True)
+    td.add_argument("--confirm", required=True, help="repeat the company id")
+    td.set_defaults(fn=cmd_tenant_delete)
     b = sub.add_parser("bench", help="measure sync and rules speed and memory on generated data (never the live database)")
     b.add_argument("--rows", type=int, default=410_000, help="order lines to generate")
     b.add_argument("--out", help="also write the result as JSON to this file")

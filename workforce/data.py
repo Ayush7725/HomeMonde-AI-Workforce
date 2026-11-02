@@ -204,7 +204,12 @@ def _archive_page(page) -> None:
         path.write_bytes(body)
 
 
-CONNECTORS = {"csv": _csv_rows, "sql": _sql_rows, "excel": _excel_rows, "api": _api_rows}
+def _no_rows(src: SourceConfig, ds: DatasetConfig, since=None):
+    """Document datasets are filled by people confirming uploaded documents, not by reading a feed."""
+    return iter(())
+
+
+CONNECTORS = {"csv": _csv_rows, "sql": _sql_rows, "excel": _excel_rows, "api": _api_rows, "documents": _no_rows}
 
 
 # ---------------------------------------------------------------- normalisation
@@ -506,7 +511,7 @@ def _insert_ignore(db: Session, model, rows: list[dict], unique: list[str]):
 
 def mark_dirty(db: Session, tenant_id: str, dataset: str, days) -> None:
     """Tell the metrics job that these days of a dataset changed."""
-    _insert_ignore(db, GoldDirty, [{"tenant_id": tenant_id, "dataset": dataset, "day": d} for d in sorted(set(days)) if d],
+    _insert_ignore(db, GoldDirty, [{"tenant_id": tenant_id, "dataset": dataset, "day": d} for d in sorted({d for d in days if d})],
                    ["tenant_id", "dataset", "day"])
 
 
@@ -843,7 +848,7 @@ def _sync_dataset(db: Session, cfg: TenantConfig, source_id: str, name: str, ds:
         mark_dirty(db, cfg.id, name, days)
     dated = sorted(d for d in days if d)
     _finish_run(run, "LOADED", "fx_pending: some amounts have no exchange rate yet" if fx_missing else "",
-                rows_valid=len(kept3), rows_new=new_n, rows_changed=changed_n, rows_unchanged=same_n,
+                rows_valid=len(kept3), rows_flagged=sum(1 for _, _, n in kept3 if meta[n][1]), rows_new=new_n, rows_changed=changed_n, rows_unchanged=same_n,
                 min_date=dated[0] if dated else None, max_date=dated[-1] if dated else None)
     clear_issues(db, cfg, source_id, name)
     if conflicts:

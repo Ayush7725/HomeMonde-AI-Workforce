@@ -48,7 +48,7 @@ How you write (your readers are business owners and managers, not technical peop
 - The headline is one plain sentence a manager can act on."""
 
 SEVERITY = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
-CHECKS = ("three_way_match", "duplicate_invoice")  # evidence produced by deterministic checks rather than metrics
+CHECKS = ("three_way_match", "duplicate_invoice", "reconcile", "material_plan")  # evidence produced by deterministic checks rather than metrics
 
 
 class WorkStopped(Exception):
@@ -500,6 +500,16 @@ def _check_facts(c: dict, currency: str) -> list[str]:
         first = c["earlier"][0]
         out.append(f"Invoice {c['invoice']} from {c['supplier']} for {currency} {_n(c['amount'])} dated {c['date']} matches an earlier invoice "
                    f"{first['invoice']} for {currency} {_n(first['amount'])} dated {first['date']} ({c['reason']}).")
+    elif c["kind"] == "reconcile":
+        out.append(f"Of {_n(c['checked'])} checked from {c['from']} to {c['to']}, {_n(c['missing'])} have no match and {_n(c['short'])} were matched "
+                   f"for too little. The total difference is {currency} {_n(c['total_difference'])}.")
+        if c.get("worst"):
+            w = c["worst"][0]
+            out.append(f"The largest is {w['key']}: expected {currency} {_n(w['expected'])}, found "
+                       + (f"{currency} {_n(w['found'])}." if w.get("found") is not None else "nothing."))
+    elif c["kind"] == "material_plan":
+        out.append(f"{c['material']}: the next {_n(c['days'])} days of demand need {_n(c['needed'])}; {_n(c['in_stock'])} are in stock and "
+                   f"{_n(c['on_order'])} on order, which is {_n(c['short'])} short.")
     return out
 
 

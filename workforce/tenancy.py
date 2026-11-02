@@ -187,6 +187,10 @@ class FieldSpec(Strict):
     min: float | None = None
     max: float | None = None
     allowed: list[str] | None = None  # for text fields, compared case-insensitively
+    # Translate a source's own words into the company's: {fulfilled: shipped}. Compared case-insensitively.
+    map: dict[str, str] = {}
+    # Set the value when another column has something in it: {cancelled_at: cancelled}.
+    if_present: dict[str, str] = {}
 
 
 class CheckSpec(Strict):
@@ -231,6 +235,7 @@ class FxConfig(Strict):
 class SourceConfig(Strict):
     type: Literal["csv", "sql", "excel", "api", "documents"]  # documents: rows arrive by upload, after a person confirms them
     location: str = ""  # directory for csv/excel files, SQLAlchemy URL for sql; may reference ${ENV}
+    enabled_if: str | None = None  # the name of an environment variable: until it is set, this source is simply not read
     preset: str | None = None  # api only: rest | shopify | shiprocket | amazon_sp | unicommerce | meta_ads
     options: dict[str, str | int | float | bool | list | dict] = {}  # api only; secrets as ${ENV} references
     schedule_minutes: int = Field(30, ge=1)
@@ -266,6 +271,11 @@ class DatasetConfig(Strict):
     fields: dict[str, FieldSpec]
     checks: list[CheckSpec] = []
     money: MoneySpec | None = None
+    # Fields worked out from the row's other numeric fields, e.g. net_amount: "quantity * price - discount".
+    computed: dict[str, str] = {}
+    # This feed's rows join another dataset (Shopify and Amazon lines into one order_lines). Keys stay apart by feed.
+    into: str | None = None
+    optional: bool = False  # a file not provided yet is "waiting", not a problem someone must fix
     ignore_columns: list[str] = []  # columns known to be in the export and deliberately not read
     # excel only: which sheets (names or patterns such as "*-25"; default: all) and which row holds the header
     # (1-based; default: found automatically as the first row naming the required columns).
@@ -292,6 +302,12 @@ class DatasetConfig(Strict):
                 bad.append(self.money.currency_field)
             if bad:
                 raise ValueError(f"money fields must be declared number fields: {bad}")
+        for f, formula in self.computed.items():
+            if f not in self.fields:
+                raise ValueError(f"computed field {f} is not declared")
+            expr.parse(formula)
+        if self.into and self.mode != "upsert":
+            raise ValueError("only upsert feeds can join another dataset")
         return self
 
 
@@ -382,10 +398,46 @@ class OutcomeCheck(Strict):
         return self
 
 
+class ReconcileCheck(Strict):
+    """Each key's amount on one side must be matched on the other, e.g. every order shipped over two weeks ago must be in
+    a settlement, for about the amount sold. Rows too recent to have arrived yet are not judged."""
+    left: str
+    right: str
+    key: str  # field holding the key on both sides
+    left_amount: str
+    right_amount: str
+    left_where: dict[str, str | int | float | bool | list] = {}
+    right_where: dict[str, str | int | float | bool | list] = {}
+    grace_days: int = Field(14, ge=0)  # left rows must be at least this old
+    lookback_days: int = Field(60, ge=1)
+    tolerance: float = Field(1.0, ge=0)  # absolute difference allowed
+    tolerance_share: float = Field(0.0, ge=0)  # plus this share of the left amount (fees, tax)
+    min_total: float = Field(0.0, ge=0)  # do not raise an alert below this total difference
+
+
+class MaterialPlan(Strict):
+    """Will the material on hand and on order cover what the next days' sales will need?
+    need = 30-day daily demand per product x days x consumption per unit, added up by material."""
+    demand_metric: str  # by product, per day
+    bom: str
+    product_field: str
+    material_field: str
+    consumption_field: str
+    stock: str | None = None  # material stock dataset
+    stock_material_field: str = "material_code"
+    stock_quantity_field: str = "quantity"
+    orders: str | None = None  # open purchase orders
+    orders_material_field: str = "material_code"
+    orders_quantity_field: str = "quantity"
+    orders_status_field: str = "status"
+    open_statuses: list[str] = ["OPEN", "CONFIRMED", "PARTIAL"]
+    days: int = Field(30, ge=1)
+
+
 class RuleConfig(Strict):
     id: str = Field(pattern=ID)
     version: str = "1.0"
-    kind: Literal["threshold", "conflict", "invoice_match", "duplicate"] = "threshold"
+    kind: Literal["threshold", "conflict", "invoice_match", "duplicate", "reconcile", "material_plan"] = "threshold"
     sentiment: Literal["problem", "opportunity"] = "problem"  # opportunities are good news worth acting on
     description: str = ""
     for_each: str | None = None
@@ -394,6 +446,8 @@ class RuleConfig(Strict):
     conflict: ConflictCheck | None = None
     invoice_match: InvoiceMatch | None = None
     duplicate: DuplicateCheck | None = None
+    reconcile: ReconcileCheck | None = None
+    material_plan: MaterialPlan | None = None
     work_type: str = Field(pattern=r"^[A-Z][A-Z0-9_]{1,40}$")
     employee: str
     priority: Priority = "MEDIUM"
@@ -726,6 +780,14 @@ class TenantConfig(Strict):
                 errs.append(f"source {d.source}: api sources need a preset")
             if d.money and self.fx is None:
                 errs.append(f"dataset {name}: money fields need an fx section in the pack")
+            if d.into:
+                target = self.datasets.get(d.into)
+                if target is None or target.into or target.mode != "upsert":
+                    errs.append(f"dataset {name}: into must name an upsert dataset that is not itself a feed")
+                elif set(target.fields) - set(d.fields):
+                    errs.append(f"dataset {name}: lacks fields of {d.into}: {sorted(set(target.fields) - set(d.fields))}")
+                elif d.date_field != target.date_field:
+                    errs.append(f"dataset {name}: date_field must match {d.into}")
         if self.fx and self.fx.dataset and self.fx.dataset not in self.datasets:
             errs.append(f"fx: unknown dataset {self.fx.dataset}")
         for name, m in self.metrics.items():
@@ -754,8 +816,9 @@ class TenantConfig(Strict):
                 bad = (expr.names(r.when) | set(r.metrics)) - set(self.metrics)
                 if bad:
                     errs.append(f"rule {r.id}: unknown metrics {sorted(bad)}")
+                dims = (r.for_each or "").split(",") if r.for_each else []
                 for mname in expr.names(r.when) | set(r.metrics):
-                    if mname in self.metrics and r.for_each and r.for_each not in self.metrics[mname].by:
+                    if mname in self.metrics and dims and not set(self.metrics[mname].by) & set(dims):
                         errs.append(f"rule {r.id}: metric {mname} is not grouped by {r.for_each}")
                 if r.outcome_check:
                     bad = expr.names(r.outcome_check.correct_when) - set(self.metrics) - {"action_taken"}
@@ -858,9 +921,31 @@ def pack_path(slug: str) -> Path:
     return get_settings().tenants_dir / slug / "tenant.yaml"
 
 
+def _merge(base, over):
+    """Pack inheritance: dicts merge, None removes, lists of items with ids merge by id, other values replace."""
+    if isinstance(base, dict) and isinstance(over, dict):
+        out = dict(base)
+        for k, v in over.items():
+            if v is None:
+                out.pop(k, None)
+            else:
+                out[k] = _merge(base.get(k), v) if k in base else v
+        return out
+    if isinstance(base, list) and isinstance(over, list) and all(isinstance(x, dict) and "id" in x for x in base + over):
+        merged = {x["id"]: x for x in base}
+        for x in over:
+            merged[x["id"]] = _merge(merged[x["id"]], x) if x["id"] in merged else x
+        return list(merged.values())
+    return over
+
+
 def load_file(path: Path) -> tuple[TenantConfig, str]:
     raw = path.read_bytes()
     data = yaml.safe_load(raw)
+    if data.get("extends"):  # a pack may build on another: same definitions, its own sources and additions
+        parent = yaml.safe_load((path.parent.parent / str(data.pop("extends")) / "tenant.yaml").read_bytes())
+        data = _merge(parent, data)
+        raw = yaml.safe_dump(data, sort_keys=True).encode()
     cfg = TenantConfig.model_validate(data)
     if cfg.id != path.parent.name:
         raise ValueError(f"tenant id '{cfg.id}' must match its directory '{path.parent.name}'")

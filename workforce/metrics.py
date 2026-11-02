@@ -9,6 +9,9 @@ from . import data, expr, gold
 from .tenancy import TenantConfig
 
 
+_ABSENT = object()
+
+
 class MetricEngine:
     """Computes metrics for one evaluation pass, memoising results so a rule pass reads each dataset once."""
 
@@ -151,6 +154,16 @@ class MetricEngine:
     def for_group(self, name: str, dim: str | None, group, exact: bool = False) -> float | None:
         m = self.cfg.metrics[name]
         vals = self.values(name, exact)
+        if dim and "," in dim:  # a pair such as "sku,channel", its group written "HM-1|amazon"
+            parts = dict(zip(dim.split(","), str(group).split("|", dim.count(","))))
+            if not m.by:
+                return vals.get(())
+            if not set(m.by) <= set(parts):
+                return None
+            found = {tuple(str(x) for x in g): v for g, v in vals.items()}.get(tuple(parts[b] for b in m.by), _ABSENT)
+            if found is not _ABSENT:
+                return found
+            return (0.0 if self._absent_is_zero(m) else None) if m.dataset else None
         if not m.by:
             return vals.get(())
         if dim is None or m.by != [dim]:

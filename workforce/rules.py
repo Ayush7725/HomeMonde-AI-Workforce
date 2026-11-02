@@ -3,7 +3,7 @@ free-form AI reasoning. Rules over stale data do not fire."""
 import logging
 from collections import defaultdict, deque
 import re
-from datetime import date
+from datetime import date, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -25,6 +25,11 @@ def rule_datasets(cfg: TenantConfig, rule: RuleConfig) -> set[str]:
         return {rule.invoice_match.invoices, rule.invoice_match.orders, rule.invoice_match.receipts}
     if rule.kind == "duplicate":
         return {rule.duplicate.dataset}
+    if rule.kind == "reconcile":
+        return {rule.reconcile.left, rule.reconcile.right}
+    if rule.kind == "material_plan":
+        p = rule.material_plan
+        return {x for x in (p.bom, p.stock, p.orders) if x}
     seen, out, todo = set(), set(), list(expr.names(rule.when) | set(rule.metrics))
     while todo:
         m = todo.pop()
@@ -48,7 +53,8 @@ def evaluate(db: Session, cfg: TenantConfig) -> int:
         if stale:
             log.info("tenant %s rule %s skipped: stale datasets %s", cfg.id, rule.id, stale)
             continue
-        fire = {"threshold": _threshold, "conflict": _conflict, "invoice_match": _invoice_match, "duplicate": _duplicates}[rule.kind]
+        fire = {"threshold": _threshold, "conflict": _conflict, "invoice_match": _invoice_match, "duplicate": _duplicates,
+                "reconcile": _reconcile, "material_plan": _material_plan}[rule.kind]
         created += fire(db, cfg, rule, engine)
     return created
 
@@ -63,9 +69,10 @@ def _fmt(cfg: TenantConfig, text: str, values: dict) -> str:
 def _threshold(db: Session, cfg: TenantConfig, rule: RuleConfig, engine: MetricEngine) -> int:
     dim = rule.for_each
     groups: set = set()
+    dims = dim.split(",") if dim else []
     for m in expr.names(rule.when):
-        if dim and cfg.metrics[m].by == [dim]:
-            groups |= {g[0] for g in engine.values(m)}
+        if dim and cfg.metrics[m].by == dims:
+            groups |= {g[0] if len(dims) == 1 else "|".join(str(x) for x in g) for g in engine.values(m)}
     if not dim:
         groups = {None}
     covered = work.groups_covered(db, cfg.id, rule.id, rule.cooldown_hours)
@@ -155,6 +162,8 @@ def _pack(cfg: TenantConfig, rule: RuleConfig, engine: MetricEngine, dim, group)
 
 def _values(dim, group, pack: dict) -> dict:
     values = {dim: group} if dim else {}
+    if dim and "," in dim:
+        values = dict(zip(dim.split(","), str(group).split("|", dim.count(","))))
     values.update({m: v["value"] for m, v in pack.items()})
     return values
 
@@ -352,6 +361,97 @@ def _duplicates(db: Session, cfg: TenantConfig, rule: RuleConfig, engine: Metric
         made += 1
     present = {"|".join(str(r.get(k)) for k in key) for _, r in rows}
     _close_cleared(db, cfg, rule, present - firing, "the entries no longer look like a duplicate, or are no longer open")
+    return made
+
+
+def _reconcile(db: Session, cfg: TenantConfig, rule: RuleConfig, engine: MetricEngine) -> int:
+    """Amounts on one side with nothing, or too little, on the other. One alert per pass listing the worst, because a
+    payout problem is one conversation with the marketplace, not hundreds of tasks."""
+    from .metrics import _matches
+    c = rule.reconcile
+    today = data.today(cfg)
+    until = today - timedelta(days=c.grace_days)
+    since = until - timedelta(days=c.lookback_days)
+    left: dict[str, float] = defaultdict(float)
+    for r in data.rows(db, cfg, c.left, since, until):
+        if _matches(r, c.left_where) and isinstance(r.get(c.left_amount), (int, float)):
+            left[str(r.get(c.key))] += r[c.left_amount]
+    right: dict[str, float] = defaultdict(float)
+    for r in data.rows(db, cfg, c.right):
+        if _matches(r, c.right_where) and isinstance(r.get(c.right_amount), (int, float)):
+            right[str(r.get(c.key))] += r[c.right_amount]
+    missing, short = [], []
+    for key, amount in left.items():
+        if amount <= 0:
+            continue
+        if key not in right:
+            missing.append({"key": key, "expected": round(amount, 2), "found": None, "difference": round(amount, 2)})
+        else:
+            diff = amount - right[key]
+            if diff > c.tolerance + c.tolerance_share * amount:
+                short.append({"key": key, "expected": round(amount, 2), "found": round(right[key], 2), "difference": round(diff, 2)})
+    gaps = sorted(missing + short, key=lambda x: -x["difference"])
+    total = round(sum(g["difference"] for g in gaps), 2)
+    group = "all"
+    if not gaps or total < c.min_total:
+        _close_cleared(db, cfg, rule, {group}, "everything due has now been matched")
+        return 0
+    if group in work.groups_covered(db, cfg.id, rule.id, rule.cooldown_hours):
+        return 0
+    check = {"kind": "reconcile", "dimension": c.key, "checked": len(left), "missing": len(missing), "short": len(short),
+             "total_difference": total, "worst": gaps[:20], "from": since.isoformat(), "to": until.isoformat()}
+    _check_finding(db, cfg, rule, group, check, {"count": len(gaps), "total": total},
+                   f"{len(gaps)} of {len(left)} not matched, difference {total:,.2f}")
+    return 1
+
+
+def _material_plan(db: Session, cfg: TenantConfig, rule: RuleConfig, engine: MetricEngine) -> int:
+    """Demand per product x consumption per unit, added up by material, against material on hand and on order."""
+    p = rule.material_plan
+    demand = {g[0]: v for g, v in engine.values(p.demand_metric, True).items() if len(g) == 1 and isinstance(v, (int, float))}
+    needed: dict[str, float] = defaultdict(float)
+    products: dict[str, list] = defaultdict(list)
+    unknown = 0
+    for r in data.rows(db, cfg, p.bom):
+        sku, material, per_unit = r.get(p.product_field), r.get(p.material_field), r.get(p.consumption_field)
+        rate = demand.get(sku)
+        if not rate:
+            continue
+        if not material or not isinstance(per_unit, (int, float)):
+            unknown += 1
+            continue
+        needed[material] += rate * p.days * per_unit
+        products[material].append((sku, round(rate * p.days * per_unit, 1)))
+    stock: dict[str, float] = defaultdict(float)
+    if p.stock:
+        for r in data.rows(db, cfg, p.stock):
+            if isinstance(r.get(p.stock_quantity_field), (int, float)):
+                stock[r.get(p.stock_material_field)] += r[p.stock_quantity_field]
+    on_order: dict[str, float] = defaultdict(float)
+    if p.orders:
+        for r in data.rows(db, cfg, p.orders):
+            if _is_open(r.get(p.orders_status_field), p.open_statuses) and isinstance(r.get(p.orders_quantity_field), (int, float)):
+                on_order[r.get(p.orders_material_field)] += r[p.orders_quantity_field]
+    firing, cleared, made = set(), set(), 0
+    covered = work.groups_covered(db, cfg.id, rule.id, rule.cooldown_hours)
+    known_stock = bool(p.stock and stock)
+    for material, need in sorted(needed.items(), key=lambda x: -x[1]):
+        have = stock.get(material, 0.0) + on_order.get(material, 0.0)
+        if not known_stock and material not in on_order:
+            continue  # without a stock count, "no material" would be a guess: stay quiet and report it below
+        if need <= have:
+            cleared.add(str(material))
+            continue
+        firing.add(str(material))
+        if str(material) in covered or made >= MAX_NEW_PER_RULE:
+            continue
+        check = {"kind": "material_plan", "dimension": p.material_field, "material": material, "days": p.days,
+                 "needed": round(need, 1), "in_stock": round(stock.get(material, 0.0), 1), "on_order": round(on_order.get(material, 0.0), 1),
+                 "short": round(need - have, 1), "top_products": sorted(products[material], key=lambda x: -x[1])[:10]}
+        _check_finding(db, cfg, rule, str(material), check, {p.material_field: material, "short": round(need - have, 1)},
+                       f"{material}: need {need:,.0f} for {p.days} days, have {have:,.0f}")
+        made += 1
+    _close_cleared(db, cfg, rule, cleared, "material on hand and on order now covers the demand")
     return made
 
 

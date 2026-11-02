@@ -28,7 +28,7 @@ def _qid():
 
 
 def test_a_person_corrects_a_row_and_it_counts_and_is_audited(env, client):
-    from workforce import data, db, events
+    from workforce import db, events, gold
     from workforce.models import Event, Record, WorkItem
     _bad_file(env)
     _sign_in(client)
@@ -42,7 +42,7 @@ def test_a_person_corrects_a_row_and_it_counts_and_is_audited(env, client):
         assert s.execute(select(Event).where(Event.type == "DATA_CORRECTED")).scalars().first()
         assert s.execute(select(WorkItem.status).where(WorkItem.title.like("Rows set aside%"))).scalar_one() == "COMPLETED"
         assert events.verify_chain(s, "homemonde") == (True, None)
-        assert data.gold.ready(s, env.cfg)
+        assert gold.ready(s, env.cfg)
     assert client.post(f"/api/data/quarantine/1/correct", json={"values": {}}).status_code == 409
 
 

@@ -7,6 +7,7 @@ import hashlib
 import itertools
 import json
 import math
+import os
 import re
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
@@ -73,13 +74,12 @@ def _csv_rows(src: SourceConfig, ds: DatasetConfig, since=None):
             yield from csv.DictReader(f, delimiter=src.delimiter)
 
 
-def _header_names(ds: DatasetConfig) -> set[str]:
-    """Column names that identify the header row: every required field, under any of its names."""
-    out = set()
+def _header_names(ds: DatasetConfig) -> list[set[str]]:
+    """For each required column, the names it may go by. A header row names every required column under one of them."""
+    out = []
     for name, spec in ds.fields.items():
-        if (spec.required or name in ds.key) and spec.default is None:
-            out.add(_fold(spec.column or name))
-            out |= {_fold(a) for a in spec.aliases}
+        if (spec.required or name in ds.key) and spec.default is None and name not in ds.computed:
+            out.append({_fold(spec.column or name)} | {_fold(a) for a in spec.aliases})
     return out
 
 
@@ -111,14 +111,14 @@ def _excel_rows(src: SourceConfig, ds: DatasetConfig, since=None):
                             break
                         continue
                     names = {_fold(c) for c in row if c is not None and str(c).strip()}
-                    if want and want <= names:
+                    if want and all(options & names for options in want):
                         header = row
                         break
                     if i >= 30:
                         break
                 if header is None:
                     if ds.sheets or len(sheets) == 1:
-                        raise SourceError(f"{path.name} / {ws.title}: no header row naming {', '.join(sorted(want))}")
+                        raise SourceError(f"{path.name} / {ws.title}: no header row naming {', '.join(sorted(min(o) for o in want))}")
                     continue  # a summary sheet in a workbook of monthly sheets
                 cols, seen = [], Counter()
                 for c in header:
@@ -336,7 +336,13 @@ def normalise(ds: DatasetConfig, raw: dict, tz: ZoneInfo | None = None, date_ord
             raise RowError(name, f"invalid {spec.type}", _shown(spec, raw.get(col))) from None
         if v is None and spec.default is not None:
             v = _convert(spec, spec.default, tz, date_order)
-        if v is None and (spec.required or name in ds.key):
+        if spec.map and isinstance(v, str):
+            v = next((to for frm, to in spec.map.items() if frm.casefold() == v.casefold()), v)
+        for other, value in spec.if_present.items():
+            if raw.get(other) not in (None, ""):
+                v = value
+                break
+        if v is None and (spec.required or name in ds.key) and name not in ds.computed:
             raise RowError(name, "required")
         if latest is not None and name == ds.date_field and v is not None and v > latest.isoformat():
             raise RowError(name, "date after today", _shown(spec, raw.get(col)))
@@ -348,6 +354,9 @@ def normalise(ds: DatasetConfig, raw: dict, tz: ZoneInfo | None = None, date_ord
             if spec.allowed is not None and isinstance(v, str) and v.casefold() not in {a.casefold() for a in spec.allowed}:
                 raise RowError(name, "not one of the allowed values", _shown(spec, v))
         out[name] = v
+    for name, formula in ds.computed.items():  # blank input: unknown, never a guess
+        v = expr.evaluate(formula, {k: x for k, x in out.items() if isinstance(x, (int, float)) and not isinstance(x, bool)})
+        out[name] = round(float(v), 4) if v is not None else None
     return out
 
 
@@ -567,7 +576,7 @@ def _report_stale(db: Session, cfg: TenantConfig, source_id: str, name: str, ds:
     Returns why the data is out of date, or None."""
     if ds.max_data_age_days is None:
         return None
-    newest = latest_snapshot(db, cfg.id, name)
+    newest = latest_snapshot(db, cfg.id, ds.into or name)
     if newest is not None and (today(cfg) - newest).days <= ds.max_data_age_days:
         clear_issues(db, cfg, source_id, name, "stale")
         return None
@@ -708,6 +717,12 @@ def _sync_dataset(db: Session, cfg: TenantConfig, source_id: str, name: str, ds:
     marked for the metric rollups. An export identical to the last one read is recognised by its fingerprint and not
     parsed again."""
     src, tz = cfg.sources[source_id], ZoneInfo(cfg.timezone)
+    if ds.optional and src.type in _SUFFIXES:
+        try:
+            _files(src, ds)
+        except SourceError:
+            return {"written": 0, "rejected": 0, "new": None, "problem": "not provided yet"}
+    silver = ds.into or name  # a feed's rows live with the dataset they join, under keys of their own
     changed_at = _file_changed_at(src, ds)
     run = IngestionRun(tenant_id=cfg.id, source_id=source_id, dataset=name, started_at=utcnow(),
                        snap_day=snap_day if ds.mode == "snapshot" else None)
@@ -810,7 +825,7 @@ def _sync_dataset(db: Session, cfg: TenantConfig, source_id: str, name: str, ds:
         _finish_run(run, "REFUSED", problem)
         return {"written": 0, "rejected": len(errors), "new": None, "problem": problem}
     now = utcnow()
-    before = _count(db, cfg.id, name)
+    before = _count(db, cfg.id, silver)
     if ds.mode == "snapshot":  # a second export the same day replaces the first: a row it no longer has is gone, not kept
         db.execute(delete(Record).where(Record.tenant_id == cfg.id, Record.dataset == name, Record.occurred_on == snap_day))
     batch, new_n, changed_n, same_n, days = [], 0, 0, 0, set()
@@ -822,16 +837,16 @@ def _sync_dataset(db: Session, cfg: TenantConfig, source_id: str, name: str, ds:
         if ds.mode == "snapshot":
             key, occurred = f"{natural}|{snap_day.isoformat()}", snap_day
         else:
-            key = natural
+            key = f"{name}::{natural}" if ds.into else natural
             occurred = date.fromisoformat(r[ds.date_field]) if ds.date_field and r.get(ds.date_field) else None
-        batch.append({"tenant_id": cfg.id, "dataset": name, "key": key, "occurred_on": occurred, "data": r, "raw": raw_row,
+        batch.append({"tenant_id": cfg.id, "dataset": silver, "key": key, "occurred_on": occurred, "data": r, "raw": raw_row,
                       "synced_at": now, "row_hash": _hash(r), "raw_hash": rh, "run_id": run.id, "dq_flags": flags or None})
         if len(batch) >= BATCH:
             if ds.mode == "snapshot":
                 _upsert(db, batch)
                 new_n += len(batch)
             else:
-                n, c, u, d = _write_silver(db, cfg, name, ds, run, batch, now)
+                n, c, u, d = _write_silver(db, cfg, silver, ds, run, batch, now)
                 new_n, changed_n, same_n = new_n + n, changed_n + c, same_n + u
                 days |= d
             batch = []
@@ -839,13 +854,13 @@ def _sync_dataset(db: Session, cfg: TenantConfig, source_id: str, name: str, ds:
         _upsert(db, batch)
         new_n += len(batch)
     else:
-        n, c, u, d = _write_silver(db, cfg, name, ds, run, batch, now)
+        n, c, u, d = _write_silver(db, cfg, silver, ds, run, batch, now)
         new_n, changed_n, same_n = new_n + n, changed_n + c, same_n + u
         days |= d
     if ds.mode == "snapshot":
         _prune_snapshots(db, cfg.id, name, snap_day - timedelta(days=ds.keep_snapshot_days))
     elif ds.date_field:
-        mark_dirty(db, cfg.id, name, days)
+        mark_dirty(db, cfg.id, silver, days)
     dated = sorted(d for d in days if d)
     _finish_run(run, "LOADED", "fx_pending: some amounts have no exchange rate yet" if fx_missing else "",
                 rows_valid=len(kept3), rows_flagged=sum(1 for _, _, n in kept3 if meta[n][1]), rows_new=new_n, rows_changed=changed_n, rows_unchanged=same_n,
@@ -879,7 +894,7 @@ def _sync_dataset(db: Session, cfg: TenantConfig, source_id: str, name: str, ds:
         events.emit(db, cfg.id, "DATA_REJECTED", f"{ds.label}: {len(errors)} invalid rows skipped of {total}",
                     dataset=name, source=source_id, invalid=len(errors), total=total, examples=causes)
     # snapshots replace the whole picture daily; only upserts have "new" rows
-    return {"written": len(kept3), "rejected": len(errors), "new": _count(db, cfg.id, name) - before if ds.mode == "upsert" else None,
+    return {"written": len(kept3), "rejected": len(errors), "new": _count(db, cfg.id, silver) - before if ds.mode == "upsert" else None,
             "problem": None, "old": old}
 
 
@@ -1057,6 +1072,8 @@ def sources_due(db: Session, cfg: TenantConfig) -> list[str]:
     due = []
     paused = paused_set(db, cfg.id, "source")
     for sid, src in cfg.sources.items():
+        if src.enabled_if and not os.environ.get(src.enabled_if):
+            continue  # credentials not provided yet
         if sid in paused:  # a paused feed is not read; its data ages into "out of date" as it should
             continue
         st = db.get(SourceState, (cfg.id, sid))
@@ -1073,6 +1090,11 @@ def freshness(db: Session, cfg: TenantConfig, dataset: str) -> tuple[str, str]:
     """(CURRENT | STALE | NEVER_SYNCED, human-readable last sync). Stale data may be shown but never treated as current."""
     ds = cfg.datasets[dataset]
     st = db.get(SourceState, (cfg.id, ds.source))
+    for name, feed in cfg.datasets.items():  # a feed that has worked and now fails makes the joined figures out of date
+        if feed.into == dataset:
+            state, label = freshness(db, cfg, name)
+            if state == "STALE":
+                return "STALE", f"{feed.label}: {label}"
     if st is None or st.last_success is None:
         return "NEVER_SYNCED", "never"
     age = utcnow() - st.last_success

@@ -64,6 +64,10 @@ def warn_if_behind(db: Session, cfg: TenantConfig) -> bool:
     q = queue_status(db, cfg)
     if not q["falling_behind"]:
         return False
+    from .models import Notification
+    if db.execute(select(Notification.id).where(Notification.tenant_id == cfg.id, Notification.kind == "queue_behind",
+                                                Notification.created_at >= utcnow() - QUEUE_LATE_AFTER).limit(1)).first():
+        return True  # already said so recently
     notify.send(db, cfg, kind="queue_behind", severity="HIGH", title="AI work is waiting too long",
                 verified=f"{q['queued']} items are waiting and the oldest has waited {q['oldest_waiting_minutes']:.0f} minutes.")
     return True

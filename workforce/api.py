@@ -95,8 +95,17 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app):
-        with db.session() as s:
-            tenancy.register_all(s)  # refuse to start on an invalid tenant pack
+        # Retry on transient SQLite locks during startup (demo runs API + worker concurrently)
+        for attempt in range(30):  # up to 30 seconds
+            try:
+                with db.session() as s:
+                    tenancy.register_all(s)  # refuse to start on an invalid tenant pack
+                break
+            except OperationalError as e:
+                if "database is locked" in str(e).lower() and attempt < 29:
+                    await asyncio.sleep(1)
+                    continue
+                raise
         yield
 
     app = FastAPI(title="AI Workforce", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)

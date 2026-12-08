@@ -52,6 +52,20 @@ export async function api(path, { method = 'GET', body } = {}) {
   return data;
 }
 
+/** Send a file as the request body. Returns the server's JSON answer. */
+export async function sendFile(path, file) {
+  let res;
+  try {
+    res = await fetch(path, { method: 'POST', headers: { 'X-CSRF-Token': csrf, 'Content-Type': 'application/octet-stream' }, body: file, credentials: 'same-origin' });
+  } catch {
+    throw new ApiError(0, OFFLINE);
+  }
+  let data = null;
+  try { data = await res.json(); } catch { /* empty body */ }
+  if (!res.ok) throw new ApiError(res.status, messageFor(res.status, data));
+  return data;
+}
+
 // Server-sent events with automatic reconnect from the last sequence number seen.
 export function subscribe(after, onEvent, onState) {
   let last = after, es = null, closed = false, retry = 1000;

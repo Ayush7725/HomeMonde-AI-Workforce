@@ -6,10 +6,7 @@ import hashlib
 import hmac
 import json
 import re
-import smtplib
-import ssl
 import urllib.error
-import urllib.parse
 import urllib.request
 from datetime import timedelta
 from email.message import EmailMessage
@@ -17,7 +14,7 @@ from email.message import EmailMessage
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import events, expr, health, notify, work
+from . import clickup, events, expr, health, notify, outbound, work
 from .db import utcnow
 from .models import ActionRecord, Approval, User, WorkItem
 from .tenancy import ActionConfig, TenantConfig, resolve_env
@@ -152,6 +149,8 @@ def decide(db: Session, cfg: TenantConfig, approval_id: str, user: User, decisio
     events.emit(db, cfg.id, "HUMAN_DECISION", f"{user.name} {label} {ap.id}" + (f" · {reason}" if reason else ""),
                 actor=f"user:{user.id}", work_id=item.id, emp=item.employee, approval=ap.id, decision=decision,
                 by=user.name, amount=amount, params=final if decision == "MODIFIED" else None)
+    if decision in ("APPROVED", "MODIFIED"):
+        clickup.enqueue_follow_up(db, cfg, ap, item, action)  # a row only; the worker creates the task
 
     if decision == "REJECTED":
         work.transition(db, cfg, item, "COMPLETED", "Closed · no action taken", outcome="REJECTED")
@@ -310,34 +309,17 @@ def _email(cfg, action, action_id, params, rec, ap, item):
     """Send the approved text exactly as approved. The Message-ID is derived from the idempotency key, so a retried
     send carries the same ID and mail systems and recipients can recognise the repeat."""
     e = action.email
-    url = urllib.parse.urlsplit(resolve_env(e.smtp_url))
-    if url.scheme not in ("smtp", "smtps") or not url.hostname:
-        raise RuntimeError("mail server address must look like smtp://user:password@host:587")
     msg = EmailMessage()
     msg["From"], msg["To"], msg["Subject"] = resolve_env(e.sender), str(params[e.to_param]).strip(), str(params[e.subject_param])
     if e.reply_to:
         msg["Reply-To"] = resolve_env(e.reply_to)
     msg["Message-ID"] = f"<{hashlib.sha256(rec.idempotency_key.encode()).hexdigest()[:32]}@workforce>"
     msg.set_content(str(params[e.body_param]))
-    try:
-        if url.scheme == "smtps":
-            server = smtplib.SMTP_SSL(url.hostname, url.port or 465, timeout=20, context=ssl.create_default_context())
-        else:
-            server = smtplib.SMTP(url.hostname, url.port or 587, timeout=20)
-        with server:
-            if url.scheme == "smtp":
-                server.starttls(context=ssl.create_default_context())
-            if url.username:
-                server.login(urllib.parse.unquote(url.username), urllib.parse.unquote(url.password or ""))
-            refused = server.send_message(msg)
-    except (smtplib.SMTPException, OSError) as err:
-        raise RuntimeError(f"mail server did not accept the message ({type(err).__name__})") from None
-    if refused:
-        raise RuntimeError("the mail server refused the recipient")
+    outbound.send_mail(e.smtp_url, msg)
     return msg["Message-ID"], True, f"sent to {msg['To']} as {msg['Message-ID']}"
 
 
-HANDLERS = {"record": _record, "webhook": _webhook, "email": _email}
+HANDLERS = {"record": _record, "webhook": _webhook, "email": _email, "clickup": clickup.handle_action}
 
 
 def approvers_for(db: Session, cfg: TenantConfig, ap: Approval) -> list[User]:

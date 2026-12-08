@@ -1,0 +1,47 @@
+{
+  "passed": false,
+  "database": "sqlite",
+  "day1_seconds": 598.4,
+  "day2_seconds": 201.2,
+  "day1": {
+    "alerts_expected": 90,
+    "alerts_found": 84,
+    "missed": [
+      "INVOICE_MISMATCH:VCH-102258",
+      "INVOICE_MISMATCH:VCH-102269",
+      "INVOICE_MISMATCH:VCH-102354",
+      "INVOICE_MISMATCH:VCH-102472",
+      "INVOICE_MISMATCH:VCH-102501",
+      "INVOICE_MISMATCH:VCH-102528"
+    ],
+    "traps": 26,
+    "traps_quiet": 26,
+    "traps_fired": [],
+    "false_alarms": [
+      "INVOICE_MISMATCH:BCM/0451",
+      "INVOICE_MISMATCH:INV-00515",
+      "INVOICE_MISMATCH:SS-00454",
+      "INVOICE_MISMATCH:SS-00455",
+      "INVOICE_MISMATCH:ST/26/0362",
+      "INVOICE_MISMATCH:UHC-0361"
+    ]
+  },
+  "day2": {
+    "should_close": 14,
+    "closed": 14,
+    "still_open_wrongly": [],
+    "should_stay_open": 76,
+    "stayed_open": 70,
+    "closed_wrongly": [
+      "INVOICE_MISMATCH:VCH-102258",
+      "INVOICE_MISMATCH:VCH-102269",
+      "INVOICE_MISMATCH:VCH-102354",
+      "INVOICE_MISMATCH:VCH-102472",
+      "INVOICE_MISMATCH:VCH-102501",
+      "INVOICE_MISMATCH:VCH-102528"
+    ],
+    "new_expected": 4,
+    "new_found": 4,
+    "new_missed": []
+  }
+}

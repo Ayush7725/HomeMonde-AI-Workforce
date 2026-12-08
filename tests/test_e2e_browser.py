@@ -96,3 +96,32 @@ def test_the_web_app_survives_what_real_people_do(env, server):
         assert status[ids["offline"]] == "PENDING"    # nothing was sent without internet
         assert status[ids["stale"]] == "APPROVED"     # approved once, by the first tab
         assert len([r for r in s.execute(select(ActionRecord)).scalars() if r.approval_id == ids["stale"]]) == 1
+
+
+def test_the_data_screen_works_in_a_real_browser(env, server):
+    from conftest import write_csv
+    from workforce import data, db, security
+    from workforce.models import QuarantineRow, Record, User
+    t = data.today(env.cfg)
+    rows = [{"order_id": f"O{i}", "line_no": 1, "order_date": t.isoformat(), "channel": "d2c", "sku": "S", "quantity": 1, "net_amount": 10,
+             "status": "delivered", "customer_email": ""} for i in range(60)]
+    rows[0]["quantity"] = "two"
+    rows[1]["quantity"] = "three"
+    write_csv(env.exports / "order_lines.csv", rows)
+    with db.session() as s:
+        data.sync_source(s, env.cfg, "exports")
+    with db.session() as s:
+        s.add(User(tenant_id="homemonde", email="owner@e2e.test", name="Test Owner", role="owner", password_hash=security.hash_password(PASSWORD)))
+        ids = {q.payload["quantity"]: q.id for q in s.execute(select(QuarantineRow)).scalars()}
+    csv_text = (env.exports / "order_lines.csv").read_text().replace("O5,", "O5B,")
+    cfg = {"base": server, "password": PASSWORD, "owner": "owner@e2e.test", "rowQuantity": ids["two"], "rowDismiss": ids["three"],
+           "csv": csv_text, "shot": os.environ.get("WORKFORCE_E2E_SHOT", "")}
+    run = subprocess.run([NODE, str(ROOT / "tests" / "e2e" / "data_desk.mjs"), json.dumps(cfg)], capture_output=True, text=True, timeout=120,
+                         env={**os.environ, "CHROME_BIN": CHROME})
+    print(run.stdout, run.stderr)
+    assert run.returncode == 0, run.stdout + run.stderr
+    with db.session() as s:
+        statuses = {q.id: q.status for q in s.execute(select(QuarantineRow)).scalars()}
+        assert statuses[ids["two"]] == "CORRECTED" and statuses[ids["three"]] == "DISMISSED"
+        assert s.execute(select(Record.data).where(Record.key == "O0|1")).scalar_one()["quantity"] == 2
+    assert "O5B," in (env.exports / "order_lines.csv").read_text()

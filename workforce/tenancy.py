@@ -18,6 +18,10 @@ ID = r"^[a-z][a-z0-9_]{0,62}$"
 _ENV = re.compile(r"\$\{([A-Z0-9_]+)(?::-([^}]*))?\}")
 
 
+_SECRET_KEY = re.compile(r"(?i)token|secret|password|api_?key")
+_URL_PASSWORD = re.compile(r"://[^/\s:@]+:(?!\$\{)[^@\s]+@")
+
+
 class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -177,11 +181,63 @@ class FieldSpec(Strict):
     sensitive: bool = False  # never sent to the LLM
     format: str | None = None  # date format when not ISO, e.g. "%d/%m/%Y" or "%m/%d/%Y"
     default: str | int | float | bool | None = None  # used when the cell is blank, e.g. reserved: 0
+    # Other names the same column has had or may get ("Item SKU", "seller-sku"). A renamed column is read and noted.
+    aliases: list[str] = []
+    # Hard checks: a value outside these is a bad row (quarantined), never a quietly wrong total.
+    min: float | None = None
+    max: float | None = None
+    allowed: list[str] | None = None  # for text fields, compared case-insensitively
+    # Translate a source's own words into the company's: {fulfilled: shipped}. Compared case-insensitively.
+    map: dict[str, str] = {}
+    # Set the value when another column has something in it: {cancelled_at: cancelled}.
+    if_present: dict[str, str] = {}
+
+
+class CheckSpec(Strict):
+    """A data-quality rule over one row. `when` is an expression over the row's numeric fields (and days_until_<date>)
+    that is TRUE when the row is wrong. Hard: the row is quarantined. Soft: it is kept, flagged, and lowers trust."""
+    id: str = Field(pattern=ID)
+    when: str
+    severity: Literal["hard", "soft"] = "soft"
+    message: str = ""
+    version: str = "1.0"
+
+    @model_validator(mode="after")
+    def _check(self):
+        expr.parse(self.when)
+        return self
+
+
+class MoneySpec(Strict):
+    """Amount fields that may be in another currency. They are converted to the company currency at the transaction's
+    date; the original amount and currency are kept beside them. No rate means unknown, never a guessed conversion."""
+    fields: list[str]
+    currency_field: str | None = None  # column holding each row's currency (e.g. Amazon's 'currency')
+    currency: str | None = None  # or: every row of this dataset is in this currency (e.g. the US tracker in USD)
+
+    @model_validator(mode="after")
+    def _check(self):
+        if bool(self.currency_field) == bool(self.currency):
+            raise ValueError("money needs exactly one of currency_field or currency")
+        return self
+
+
+class FxConfig(Strict):
+    """Exchange rates into the company currency: a dataset of (currency, date, rate) rows and/or fixed rates."""
+    dataset: str | None = None
+    currency_field: str = "currency"
+    date_field: str = "rate_date"
+    rate_field: str = "rate"  # company-currency units per one unit of the other currency
+    static: dict[str, float] = {}
+    max_age_days: int = Field(7, ge=0, le=60)  # use the newest rate at most this many days before the transaction
 
 
 class SourceConfig(Strict):
-    type: Literal["csv", "sql"]
-    location: str  # directory for csv, SQLAlchemy URL for sql; may reference ${ENV}
+    type: Literal["csv", "sql", "excel", "api", "documents"]  # documents: rows arrive by upload, after a person confirms them
+    location: str = ""  # directory for csv/excel files, SQLAlchemy URL for sql; may reference ${ENV}
+    enabled_if: str | None = None  # the name of an environment variable: until it is set, this source is simply not read
+    preset: str | None = None  # api only: rest | shopify | shiprocket | amazon_sp | unicommerce | meta_ads
+    options: dict[str, str | int | float | bool | list | dict] = {}  # api only; secrets as ${ENV} references
     schedule_minutes: int = Field(30, ge=1)
     label: str = ""
     delimiter: str = Field(",", min_length=1, max_length=1)  # csv only
@@ -213,6 +269,21 @@ class DatasetConfig(Strict):
     max_data_age_days: int | None = Field(None, ge=0)
     signs: SignRule | None = None
     fields: dict[str, FieldSpec]
+    checks: list[CheckSpec] = []
+    money: MoneySpec | None = None
+    # Fields worked out from the row's other numeric fields, e.g. net_amount: "quantity * price - discount".
+    computed: dict[str, str] = {}
+    # This feed's rows join another dataset (Shopify and Amazon lines into one order_lines). Keys stay apart by feed.
+    into: str | None = None
+    optional: bool = False  # a file not provided yet is "waiting", not a problem someone must fix
+    ignore_columns: list[str] = []  # columns known to be in the export and deliberately not read
+    # excel only: which sheets (names or patterns such as "*-25"; default: all) and which row holds the header
+    # (1-based; default: found automatically as the first row naming the required columns).
+    sheets: list[str] = []
+    header_row: int | None = Field(None, ge=1)
+    # api only: extra query parameters, and whether each pull asks only for what changed since the last good one
+    params: dict[str, str | int | float | bool] = {}
+    incremental: bool = False
 
     @model_validator(mode="after")
     def _check(self):
@@ -225,6 +296,18 @@ class DatasetConfig(Strict):
             raise ValueError("snapshot datasets are dated by sync date; remove date_field")
         if self.max_data_age_days is not None and not self.date_field:
             raise ValueError("max_data_age_days needs a date_field")
+        if self.money:
+            bad = [f for f in self.money.fields if f not in self.fields or self.fields[f].type != "number"]
+            if self.money.currency_field and self.money.currency_field not in self.fields:
+                bad.append(self.money.currency_field)
+            if bad:
+                raise ValueError(f"money fields must be declared number fields: {bad}")
+        for f, formula in self.computed.items():
+            if f not in self.fields:
+                raise ValueError(f"computed field {f} is not declared")
+            expr.parse(formula)
+        if self.into and self.mode != "upsert":
+            raise ValueError("only upsert feeds can join another dataset")
         return self
 
 
@@ -315,10 +398,46 @@ class OutcomeCheck(Strict):
         return self
 
 
+class ReconcileCheck(Strict):
+    """Each key's amount on one side must be matched on the other, e.g. every order shipped over two weeks ago must be in
+    a settlement, for about the amount sold. Rows too recent to have arrived yet are not judged."""
+    left: str
+    right: str
+    key: str  # field holding the key on both sides
+    left_amount: str
+    right_amount: str
+    left_where: dict[str, str | int | float | bool | list] = {}
+    right_where: dict[str, str | int | float | bool | list] = {}
+    grace_days: int = Field(14, ge=0)  # left rows must be at least this old
+    lookback_days: int = Field(60, ge=1)
+    tolerance: float = Field(1.0, ge=0)  # absolute difference allowed
+    tolerance_share: float = Field(0.0, ge=0)  # plus this share of the left amount (fees, tax)
+    min_total: float = Field(0.0, ge=0)  # do not raise an alert below this total difference
+
+
+class MaterialPlan(Strict):
+    """Will the material on hand and on order cover what the next days' sales will need?
+    need = 30-day daily demand per product x days x consumption per unit, added up by material."""
+    demand_metric: str  # by product, per day
+    bom: str
+    product_field: str
+    material_field: str
+    consumption_field: str
+    stock: str | None = None  # material stock dataset
+    stock_material_field: str = "material_code"
+    stock_quantity_field: str = "quantity"
+    orders: str | None = None  # open purchase orders
+    orders_material_field: str = "material_code"
+    orders_quantity_field: str = "quantity"
+    orders_status_field: str = "status"
+    open_statuses: list[str] = ["OPEN", "CONFIRMED", "PARTIAL"]
+    days: int = Field(30, ge=1)
+
+
 class RuleConfig(Strict):
     id: str = Field(pattern=ID)
     version: str = "1.0"
-    kind: Literal["threshold", "conflict", "invoice_match", "duplicate"] = "threshold"
+    kind: Literal["threshold", "conflict", "invoice_match", "duplicate", "reconcile", "material_plan"] = "threshold"
     sentiment: Literal["problem", "opportunity"] = "problem"  # opportunities are good news worth acting on
     description: str = ""
     for_each: str | None = None
@@ -327,6 +446,10 @@ class RuleConfig(Strict):
     conflict: ConflictCheck | None = None
     invoice_match: InvoiceMatch | None = None
     duplicate: DuplicateCheck | None = None
+    reconcile: ReconcileCheck | None = None
+    material_plan: MaterialPlan | None = None
+    # Shown with the alert when known, but the rule does not wait for their data (e.g. the rupee value of dead stock).
+    optional_metrics: list[str] = []
     work_type: str = Field(pattern=r"^[A-Z][A-Z0-9_]{1,40}$")
     employee: str
     priority: Priority = "MEDIUM"
@@ -404,13 +527,20 @@ class EmailConfig(Strict):
     body_param: str = "message"
 
 
+class ClickupActionConfig(Strict):
+    """Per-action overrides for handler: clickup."""
+    list_id: str | None = None
+    due_days: int | None = Field(None, ge=0, le=365)
+
+
 class ActionConfig(Strict):
     label: str
     description: str
-    handler: Literal["record", "webhook", "email"] = "record"
+    handler: Literal["record", "webhook", "email", "clickup"] = "record"
     url: str | None = None
     secret: str | None = None
     email: EmailConfig | None = None
+    clickup: ClickupActionConfig | None = None
     params: dict[str, ParamSpec]
     amount: str | None = None  # expression over params, e.g. "quantity * unit_price"
     level: Literal[1, 2, 3] = 2  # 1 auto, 2 human approves, 3 human only
@@ -432,6 +562,119 @@ class ActionConfig(Strict):
             if unknown:
                 raise ValueError(f"amount uses unknown params {unknown}")
         return self
+
+
+def _env_secret(v: str, what: str) -> None:
+    if not _ENV.search(v):
+        raise ValueError(f"{what} must come from the environment, e.g. ${{MY_TOKEN}}; secrets never live in the pack")
+
+
+class ClickupConfig(Strict):
+    """ClickUp handoff (API v2). token is a personal API token or OAuth access token, always from the environment.
+    assignees maps a person's email (the approver) or an area id to a ClickUp user id: the approver wins, then the
+    action's area, then default_assignee. idempotency_field: optional id of a text custom field on the list that
+    stores the workforce key, so a retried create finds the task it already made (otherwise a marker line in the
+    description is searched)."""
+    token: str
+    list_id: str
+    api_url: str = "https://api.clickup.com"
+    assignees: dict[str, int] = {}
+    default_assignee: int | None = None
+    due_days: int | None = Field(3, ge=0, le=365)
+    priorities: dict[Priority, int] = {"CRITICAL": 1, "HIGH": 2, "MEDIUM": 3, "LOW": 4}
+    tags: list[str] = []
+    idempotency_field: str | None = None
+    follow_up_decisions: bool = False  # every approved decision (any handler) also becomes a ClickUp follow-up task
+    poll_minutes: int = Field(30, ge=5, le=1440)
+    max_attempts: int = Field(5, ge=1, le=10)
+
+    @model_validator(mode="after")
+    def _check(self):
+        _env_secret(self.token, "clickup.token")
+        bad = {k: v for k, v in self.priorities.items() if v not in (1, 2, 3, 4)}
+        if bad:
+            raise ValueError(f"clickup.priorities must be 1 (urgent) to 4 (low): {bad}")
+        return self
+
+
+BriefPart = Literal["title", "overview", "top1", "top2", "top3", "link"]
+
+
+class WhatsAppTemplate(Strict):
+    """An approved WhatsApp message template. body lists what fills its {{1}}, {{2}}, ... parameters, in order.
+    link_button: the template has a URL button whose dynamic suffix is the task's or brief's path."""
+    name: str = Field(pattern=r"^[a-z0-9_]{1,512}$")
+    language: str = "en"
+    body: list[BriefPart] = ["title", "top1", "top2", "top3", "link"]
+    link_button: bool = False
+
+
+class WhatsAppConfig(Strict):
+    """WhatsApp Cloud API: POST {api_url}/{api_version}/{phone_number_id}/messages with a bearer token."""
+    phone_number_id: str
+    token: str
+    api_version: str = Field("v25.0", pattern=r"^v\d+\.\d+$")  # Meta retires versions; move this up over time
+    api_url: str = "https://graph.facebook.com"
+    template: WhatsAppTemplate
+
+    @model_validator(mode="after")
+    def _check(self):
+        _env_secret(self.token, "whatsapp.token")
+        return self
+
+
+class DeliveryChannel(Strict):
+    """Where finished briefs go. to: email addresses, WhatsApp numbers in international format (+91...), or webhook
+    URLs; each may be an ${ENV} reference. hour: do not send before this local hour."""
+    id: str | None = Field(None, pattern=ID)
+    kind: Literal["email", "whatsapp", "webhook"]
+    to: list[str] = Field(min_length=1)
+    reports: list[Literal["daily", "weekly", "monthly"]] = ["daily"]
+    hour: int | None = Field(None, ge=0, le=23)
+    email: EmailConfig | None = None
+    whatsapp: WhatsAppConfig | None = None
+    secret: str | None = None  # webhook: HMAC-SHA256 signing secret
+    include_sensitive: bool = False  # also carry what sensitive employees (HR) found; off, it stays in the app
+
+    @property
+    def key(self) -> str:
+        return self.id or self.kind
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.kind == "email" and not self.email:
+            raise ValueError("email delivery needs email settings (smtp_url, sender)")
+        if self.kind == "whatsapp" and not self.whatsapp:
+            raise ValueError("whatsapp delivery needs whatsapp settings (phone_number_id, token, template)")
+        for t in self.to:  # the errors never repeat the value: a phone number is personal data
+            if _ENV.search(t):
+                continue
+            if self.kind == "email" and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", t):
+                raise ValueError("an email delivery recipient is not an email address")
+            if self.kind == "whatsapp" and not re.match(r"^\+?[1-9]\d{7,14}$", t.replace(" ", "")):
+                raise ValueError("a WhatsApp recipient must be a full international number, e.g. +9198XXXXXXXX")
+            if self.kind == "webhook" and not t.startswith(("https://", "http://")):
+                raise ValueError("a webhook delivery target must be an http(s) URL")
+        return self
+
+
+class DeliveryConfig(Strict):
+    public_url: str | None = None  # base URL of the app for links; else WORKFORCE_PUBLIC_URL
+    max_attempts: int = Field(5, ge=1, le=10)
+    channels: list[DeliveryChannel] = []
+
+    @model_validator(mode="after")
+    def _check(self):
+        keys = [c.key for c in self.channels]
+        dup = sorted({k for k in keys if keys.count(k) > 1})
+        if dup:
+            raise ValueError(f"delivery channels need distinct ids ({', '.join(dup)} used twice); add id: to each")
+        return self
+
+
+class OutcomeTrackingConfig(Strict):
+    """How long a decision's alert has to clear before the decision counts as not having worked."""
+    window_days: int = Field(7, ge=1, le=90)
 
 
 class EmployeeConfig(Strict):
@@ -506,7 +749,18 @@ class TenantConfig(Strict):
     reports: ReportsConfig = ReportsConfig()
     home: HomeConfig = HomeConfig()
     notify: NotifyConfig = NotifyConfig()
+    fx: FxConfig | None = None
     layout: LayoutConfig
+    delivery: DeliveryConfig = DeliveryConfig()
+    clickup: ClickupConfig | None = None
+    outcomes: OutcomeTrackingConfig = OutcomeTrackingConfig()
+
+    @model_validator(mode="after")
+    def _follow_through_refs(self):
+        for name, a in self.actions.items():
+            if a.handler == "clickup" and self.clickup is None:
+                raise ValueError(f"action {name}: handler clickup needs a clickup section (token, list_id)")
+        return self
 
     @model_validator(mode="after")
     def _cross_refs(self):
@@ -515,9 +769,29 @@ class TenantConfig(Strict):
         for k in [*self.datasets, *self.metrics, *self.employees, *self.tools, *self.actions, *self.sources, *areas]:
             if not re.match(ID, k):
                 errs.append(f"invalid id '{k}' (lowercase letters, digits, underscore)")
+        for name, src in self.sources.items():
+            for k, v in src.options.items():
+                if _SECRET_KEY.search(k) and isinstance(v, str) and not _ENV.fullmatch(v.strip()):
+                    errs.append(f"source {name}: option '{k}' looks like a secret; use a ${{ENV}} reference, never the value")
+            if _URL_PASSWORD.search(src.location or ""):
+                errs.append(f"source {name}: location contains a secret password; use a ${{ENV}} reference")
         for name, d in self.datasets.items():
             if d.source not in self.sources:
                 errs.append(f"dataset {name}: unknown source {d.source}")
+            elif self.sources[d.source].type == "api" and not self.sources[d.source].preset:
+                errs.append(f"source {d.source}: api sources need a preset")
+            if d.money and self.fx is None:
+                errs.append(f"dataset {name}: money fields need an fx section in the pack")
+            if d.into:
+                target = self.datasets.get(d.into)
+                if target is None or target.into or target.mode != "upsert":
+                    errs.append(f"dataset {name}: into must name an upsert dataset that is not itself a feed")
+                elif set(target.fields) - set(d.fields):
+                    errs.append(f"dataset {name}: lacks fields of {d.into}: {sorted(set(target.fields) - set(d.fields))}")
+                elif d.date_field != target.date_field:
+                    errs.append(f"dataset {name}: date_field must match {d.into}")
+        if self.fx and self.fx.dataset and self.fx.dataset not in self.datasets:
+            errs.append(f"fx: unknown dataset {self.fx.dataset}")
         for name, m in self.metrics.items():
             if m.dataset:
                 ds = self.datasets.get(m.dataset)
@@ -541,11 +815,12 @@ class TenantConfig(Strict):
             if r.employee not in self.employees:
                 errs.append(f"rule {r.id}: unknown employee {r.employee}")
             if r.kind == "threshold":
-                bad = (expr.names(r.when) | set(r.metrics)) - set(self.metrics)
+                bad = (expr.names(r.when) | set(r.metrics) | set(r.optional_metrics)) - set(self.metrics)
                 if bad:
                     errs.append(f"rule {r.id}: unknown metrics {sorted(bad)}")
+                dims = (r.for_each or "").split(",") if r.for_each else []
                 for mname in expr.names(r.when) | set(r.metrics):
-                    if mname in self.metrics and r.for_each and r.for_each not in self.metrics[mname].by:
+                    if mname in self.metrics and dims and not set(self.metrics[mname].by) & set(dims):
                         errs.append(f"rule {r.id}: metric {mname} is not grouped by {r.for_each}")
                 if r.outcome_check:
                     bad = expr.names(r.outcome_check.correct_when) - set(self.metrics) - {"action_taken"}
@@ -648,9 +923,31 @@ def pack_path(slug: str) -> Path:
     return get_settings().tenants_dir / slug / "tenant.yaml"
 
 
+def _merge(base, over):
+    """Pack inheritance: dicts merge, None removes, lists of items with ids merge by id, other values replace."""
+    if isinstance(base, dict) and isinstance(over, dict):
+        out = dict(base)
+        for k, v in over.items():
+            if v is None:
+                out.pop(k, None)
+            else:
+                out[k] = _merge(base.get(k), v) if k in base else v
+        return out
+    if isinstance(base, list) and isinstance(over, list) and all(isinstance(x, dict) and "id" in x for x in base + over):
+        merged = {x["id"]: x for x in base}
+        for x in over:
+            merged[x["id"]] = _merge(merged[x["id"]], x) if x["id"] in merged else x
+        return list(merged.values())
+    return over
+
+
 def load_file(path: Path) -> tuple[TenantConfig, str]:
     raw = path.read_bytes()
     data = yaml.safe_load(raw)
+    if data.get("extends"):  # a pack may build on another: same definitions, its own sources and additions
+        parent = yaml.safe_load((path.parent.parent / str(data.pop("extends")) / "tenant.yaml").read_bytes())
+        data = _merge(parent, data)
+        raw = yaml.safe_dump(data, sort_keys=True).encode()
     cfg = TenantConfig.model_validate(data)
     if cfg.id != path.parent.name:
         raise ValueError(f"tenant id '{cfg.id}' must match its directory '{path.parent.name}'")

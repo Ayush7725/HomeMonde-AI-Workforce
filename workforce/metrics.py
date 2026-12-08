@@ -1,12 +1,15 @@
 """Deterministic metric engine. The single calculator of record for business numbers:
 the AI reads these results, it never produces them."""
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import timedelta
 
 from sqlalchemy.orm import Session
 
-from . import data, expr
+from . import data, expr, gold
 from .tenancy import TenantConfig
+
+
+_ABSENT = object()
 
 
 class MetricEngine:
@@ -17,6 +20,7 @@ class MetricEngine:
         self._rows: dict[tuple, list[dict]] = {}
         self._exact: dict[str, dict[tuple, float | None]] = {}
         self._memo: dict[str, dict[tuple, float | None]] = {}
+        self._gold: set[str] | None = None
 
     def _dataset_rows(self, dataset: str, window: int | None, offset: int = 0) -> list[dict]:
         key = (dataset, window, offset)
@@ -38,7 +42,11 @@ class MetricEngine:
             return self._exact[name]
         m = self.cfg.metrics[name]
         out: dict[tuple, float | None] = {}
-        if m.dataset:
+        if self._gold is None:
+            self._gold = gold.ready(self.db, self.cfg)
+        if name in self._gold:
+            out = self._from_rollups(name, m)
+        elif m.dataset:
             groups: dict[tuple, list] = defaultdict(list)
             distinct: dict[tuple, set] = defaultdict(set)
             unknown: set[tuple] = set()  # groups with a row whose value could not be worked out (a blank input)
@@ -92,14 +100,33 @@ class MetricEngine:
         self._exact[name] = out
         return out
 
+    def _from_rollups(self, name: str, m) -> dict[tuple, float | None]:
+        """The same result as the row-by-row branch above, from the stored daily parts."""
+        today = data.today(self.cfg)
+        shift = (gold.REFERENCE_DAY - today).days if gold.shift_of(m) else 0
+        out: dict[tuple, float | None] = {}
+        for g, p in gold.window(self.db, self.cfg, name, today).items():
+            if not p["n"]:
+                out[g] = None  # every row blank: unknown, not missing (and never a zero)
+                continue
+            if m.agg in ("sum", "count"):
+                v = float(p["total"])
+            elif m.agg == "avg":
+                v = p["total"] / p["n"]
+            elif m.agg == "min":
+                v = p["vmin"] + shift
+            elif m.agg == "max":
+                v = p["vmax"] + shift
+            else:
+                v = float(len(p["distinct"]))
+            out[g] = v / m.window_days if m.per_day else v
+        if not m.by and not out:
+            out[()] = 0.0 if self._absent_is_zero(m) else None
+        return out
+
     def _numeric(self, dataset: str, row: dict) -> dict:
         """Numeric view of a row for value expressions; each date field also exposes days_until_<field>."""
-        env = {k: v for k, v in row.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
-        today = data.today(self.cfg)
-        for f, spec in self.cfg.datasets[dataset].fields.items():
-            if spec.type == "date" and row.get(f):
-                env[f"days_until_{f}"] = (date.fromisoformat(row[f]) - today).days
-        return env
+        return data.row_env(self.cfg.datasets[dataset], row, data.today(self.cfg))
 
     def record_ids(self, name: str, filters: dict) -> list[int]:
         """The source records behind a metric value, for drill-down. Derived metrics combine their parts."""
@@ -127,6 +154,16 @@ class MetricEngine:
     def for_group(self, name: str, dim: str | None, group, exact: bool = False) -> float | None:
         m = self.cfg.metrics[name]
         vals = self.values(name, exact)
+        if dim and "," in dim:  # a pair such as "sku,channel", its group written "HM-1|amazon"
+            parts = dict(zip(dim.split(","), str(group).split("|", dim.count(","))))
+            if not m.by:
+                return vals.get(())
+            if not set(m.by) <= set(parts):
+                return None
+            found = {tuple(str(x) for x in g): v for g, v in vals.items()}.get(tuple(parts[b] for b in m.by), _ABSENT)
+            if found is not _ABSENT:
+                return found
+            return (0.0 if self._absent_is_zero(m) else None) if m.dataset else None
         if not m.by:
             return vals.get(())
         if dim is None or m.by != [dim]:

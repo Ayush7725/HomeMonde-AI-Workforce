@@ -9,3 +9,4 @@ exports/
 demo/.runtime/
 backups/
 .env.demo
+.claude/

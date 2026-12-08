@@ -3,6 +3,10 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
 WORKDIR /app
 
+# Document reading: pdftotext/pdftoppm/pdfinfo for PDFs, tesseract for scans (workforce/documents.py).
+RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-eng \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY pyproject.toml ./
 COPY workforce ./workforce
 RUN pip install . && useradd --system --uid 10001 workforce

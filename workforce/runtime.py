@@ -11,11 +11,11 @@ from datetime import timedelta
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import actions, ai_settings, data, events, health, notify, tools, validation, work
+from . import actions, ai_settings, costs, data, events, health, notify, tools, validation, versions, work
 from .db import utcnow
 from .llm import LLM, LLMRefused, LLMRetryable, LLMUnavailable, assistant_message, route_label
 from .metrics import MetricEngine
-from .models import Approval, Evidence, LlmUsage, Record, WorkItem
+from .models import Approval, Evidence, FindingReview, LlmUsage, Record, WorkItem
 from .settings import get_settings
 from .tenancy import TenantConfig
 
@@ -48,7 +48,7 @@ How you write (your readers are business owners and managers, not technical peop
 - The headline is one plain sentence a manager can act on."""
 
 SEVERITY = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
-CHECKS = ("three_way_match", "duplicate_invoice")  # evidence produced by deterministic checks rather than metrics
+CHECKS = ("three_way_match", "duplicate_invoice", "reconcile", "material_plan")  # evidence produced by deterministic checks rather than metrics
 
 
 class WorkStopped(Exception):
@@ -302,11 +302,69 @@ def _unchanged_repeat(db: Session, cfg: TenantConfig, item: WorkItem) -> WorkIte
     return None
 
 
+def _exact_repeat(db: Session, cfg: TenantConfig, item: WorkItem) -> tuple[WorkItem | None, str | None]:
+    """An earlier AI explanation of exactly this evidence, from the same rule version, prompt and model."""
+    days = costs.exact_reuse_days(cfg)
+    prompt = versions.fingerprint(system_prompt(cfg, item.employee))
+    wanted = costs.evidence_hash(item.context, prompt)
+    if not days or not wanted or not item.rule_id:
+        return None, None
+    if db.execute(select(Evidence.id).where(Evidence.tenant_id == cfg.id, Evidence.work_id == item.id, Evidence.freshness != "CURRENT")).first():
+        return None, None
+    tier = cfg.ai.investigation_tier(item.priority)
+    earlier = db.execute(select(WorkItem).where(
+        WorkItem.tenant_id == cfg.id, WorkItem.rule_id == item.rule_id, WorkItem.parent_id.is_(None), WorkItem.id != item.id,
+        WorkItem.created_at >= utcnow() - timedelta(days=days)).order_by(WorkItem.created_at.desc()).limit(50)).scalars().all()
+    for prev in earlier:
+        f = prev.finding or {}
+        made = f.get("versions") or {}
+        if not f.get("ai") or f.get("repeat_of") or f.get("outcome") != "FINDING" or f.get("validation_notes"):
+            continue
+        if db.execute(select(FindingReview.id).where(FindingReview.tenant_id == cfg.id, FindingReview.work_id == prev.id,
+                                                     FindingReview.verdict == "WRONG")).first():
+            continue  # never repeat an answer that was judged wrong
+        if prompt in made.get("prompts", []) and getattr(cfg.ai, tier).model in made.get("models", []) \
+                and costs.evidence_hash(prev.context, prompt) == wanted:
+            return prev, wanted
+    return None, None
+
+
+def _reuse_exact(db: Session, cfg: TenantConfig, item: WorkItem) -> bool:
+    """Reuse the earlier explanation in full, with the evidence it cites. Its claims go through validation again, and
+    its suggested action is never proposed a second time: that decision was made on the earlier task."""
+    prev, digest = _exact_repeat(db, cfg, item)
+    if prev is None:
+        return False
+    now, then = _evidence_map(db, item), _evidence_map(db, prev)
+    if any(r.startswith("M") and (now.get(r) or {}).get("name") != e["name"] for r, e in then.items()):
+        return False
+    cleaned, problems = validation.check({**prev.finding, "recommendation": None}, {**then, **now}, cfg, item.employee)
+    if problems or cleaned["outcome"] != "FINDING":
+        return False
+    for e in db.execute(select(Evidence).where(Evidence.tenant_id == cfg.id, Evidence.work_id == prev.id, Evidence.kind != "metric")).scalars().all():
+        db.add(Evidence(tenant_id=cfg.id, work_id=item.id, ref=e.ref, kind=e.kind, employee=e.employee, name=e.name, args=e.args, result=e.result,
+                        freshness=e.freshness, source=f"Reused from {prev.id}: {e.source}"[:200], record_ids=e.record_ids, record_count=e.record_count))
+    db.flush()
+    earlier = prev.finding.get("recommendation")
+    cleaned.update(ai=True, repeat_of=prev.id, exact_reuse=True, explain_available=True, evidence_hash=digest, model=prev.finding.get("model"),
+                   **({"earlier_recommendation": earlier} if earlier else {}))
+    cleaned["unknowns"].append(f"The evidence is identical to {prev.id} ({prev.created_at:%Y-%m-%d}), so its explanation is reused. "
+                               "Choose Explain for a fresh analysis and a new suggestion.")
+    cleaned["quality_basis"].append(f"Same evidence as {prev.id}; its AI explanation was reused instead of paid for again")
+    events.emit(db, cfg.id, "EXPLANATION_REUSED", f"{item.id}: evidence identical to {prev.id}; explanation reused",
+                actor=item.employee, work_id=item.id, emp=item.employee, repeat_of=prev.id, exact=True)
+    _finish(db, cfg, item, cleaned, [])
+    return True
+
+
 def _without_ai(db: Session, cfg: TenantConfig, item: WorkItem, seeded: list[dict]) -> bool:
-    """Spend controls for rule alerts, applied before any model call: alerts below ai.auto_explain get their verified
-    figures and an Explain button, and unchanged repeats point to the earlier explanation. True when finished here."""
+    """Spend controls for rule alerts, applied before any model call: identical evidence reuses the earlier explanation,
+    alerts below ai.auto_explain get their verified figures and an Explain button, and unchanged repeats point to the
+    earlier explanation. True when finished here."""
     if item.origin not in ("rule", "check") or item.context.get("explain_requested"):
         return False
+    if _reuse_exact(db, cfg, item):
+        return True
     if item.priority not in cfg.ai.auto_explain:
         finding = _deterministic_finding(cfg, item, seeded, "", unknown=EXPLAIN_ON_REQUEST)
         finding["explain_available"] = True
@@ -429,7 +487,9 @@ def _check_facts(c: dict, currency: str) -> list[str]:
     """Plain statements of a deterministic check, using only the figures it computed."""
     out = []
     if c["kind"] == "three_way_match":
-        billed = f"{_n(c['billed_quantity'])}" + (f" at {currency} {_n(c['billed_unit_price'])} each" if c.get("billed_unit_price") is not None else "")
+        # an invoice with no quantity is raised on purpose ("it cannot be checked"), so its figures may be missing here
+        billed = (_n(c["billed_quantity"]) if c.get("billed_quantity") is not None else "an unstated quantity") + \
+            (f" at {currency} {_n(c['billed_unit_price'])} each" if c.get("billed_unit_price") is not None else "")
         out.append(f"Invoice {c['invoice']} from {c['supplier']} bills {billed} against order {c['po_number']}.")
         if c.get("ordered_quantity") is not None:
             out.append(f"The order is for {_n(c['ordered_quantity'])}" + (f" at {currency} {_n(c['order_unit_price'])} each." if c.get("order_unit_price") is not None else "."))
@@ -440,7 +500,40 @@ def _check_facts(c: dict, currency: str) -> list[str]:
         first = c["earlier"][0]
         out.append(f"Invoice {c['invoice']} from {c['supplier']} for {currency} {_n(c['amount'])} dated {c['date']} matches an earlier invoice "
                    f"{first['invoice']} for {currency} {_n(first['amount'])} dated {first['date']} ({c['reason']}).")
+    elif c["kind"] == "reconcile":
+        out.append(f"Of {_n(c['checked'])} checked from {c['from']} to {c['to']}, {_n(c['missing'])} have no match and {_n(c['short'])} were matched "
+                   f"for too little. The total difference is {currency} {_n(c['total_difference'])}.")
+        if c.get("worst"):
+            w = c["worst"][0]
+            out.append(f"The largest is {w['key']}: expected {currency} {_n(w['expected'])}, found "
+                       + (f"{currency} {_n(w['found'])}." if w.get("found") is not None else "nothing."))
+    elif c["kind"] == "material_plan":
+        out.append(f"{c['material']}: the next {_n(c['days'])} days of demand need {_n(c['needed'])}; {_n(c['in_stock'])} are in stock and "
+                   f"{_n(c['on_order'])} on order, which is {_n(c['short'])} short.")
     return out
+
+
+def _apply_data_flags(db: Session, cfg: TenantConfig, item: WorkItem, finding: dict) -> None:
+    """Rows kept with a soft data-quality flag lower how far a finding built on them may be trusted: never CONFIRMED."""
+    rule = next((r for r in cfg.rules if r.id == item.rule_id), None)
+    if rule is None:
+        return
+    from .models import IngestionRun
+    from .rules import rule_datasets
+    flagged = {}
+    for name in rule_datasets(cfg, rule):
+        run = db.execute(select(IngestionRun.rows_flagged).where(
+            IngestionRun.tenant_id == cfg.id, IngestionRun.dataset == name, IngestionRun.status == "LOADED")
+            .order_by(IngestionRun.id.desc()).limit(1)).scalar()
+        if run:
+            flagged[cfg.datasets[name].label] = run
+    if not flagged:
+        return
+    finding["data_flags"] = flagged
+    finding.setdefault("quality_basis", []).append(
+        "Some source rows carry data-quality warnings: " + ", ".join(f"{k} ({v:,})" for k, v in flagged.items()))
+    if finding.get("evidence_quality") == "CONFIRMED":
+        finding["evidence_quality"] = "LIKELY"
 
 
 def _finish(db: Session, cfg: TenantConfig, item: WorkItem, finding: dict, problems: list[str],
@@ -458,6 +551,8 @@ def _finish(db: Session, cfg: TenantConfig, item: WorkItem, finding: dict, probl
     if review_gate:
         force_status = ("NEEDS_HUMAN_REVIEW", "HUMAN_REVIEW_REQUIRED")
         basis.append("A person must check this because it is urgent and the evidence is weak")
+    _apply_data_flags(db, cfg, item, finding)
+    finding["versions"] = versions.stamp(db, cfg.id, item)
     item.finding = finding
     for s in finding["statements"]:
         events.emit(db, cfg.id, "EVIDENCE_ADDED", f"{s['kind']} · {s['text']}", actor=item.employee, work_id=item.id,

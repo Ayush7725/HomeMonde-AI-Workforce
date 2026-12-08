@@ -37,6 +37,8 @@ services:
     volumes: &mounts
       - ./tenants:/app/tenants:ro
       - ${EXPORTS_DIR:-./exports}:/data/exports:ro
+      - ${INBOX_DIR:-./inbox}:/data/inbox      # files people upload in the app, read by the worker (uid 10001 writes here)
+      - ${ARCHIVE_DIR:-./archive}:/data/archive  # raw API responses and archived Bronze rows (uid 10001 writes here)
     ports:
       - "127.0.0.1:8000:8000"   # publish through your TLS reverse proxy, not directly
     depends_on:

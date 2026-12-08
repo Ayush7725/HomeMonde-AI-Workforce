@@ -1,0 +1,22 @@
+# Quality gate and AI cost discipline for HomeMonde. Every value is optional; see workforce/evals.py for the defaults.
+
+gate:
+  min_grounding: 0.98        # share of AI findings that pass the evidence check with no claim removed
+  max_agreement_drop: 2.0    # points below the baseline before the gate fails
+
+limits:                      # longer than this is not an explanation a busy owner will read
+  headline_words: 35
+  total_words: 300
+  statements: 12
+
+# Identical evidence, rule version, prompt and model: reuse the earlier explanation for this many days. 0 switches it off.
+exact_reuse_days: 30
+
+# Alerts below ai.auto_explain report their figures at once and wait for someone to press Explain, which costs nothing.
+# List priorities here, e.g. [LOW], to have them explained overnight instead, newest first and up to the cap. Off for now:
+# turning it on adds model spend (the daily AI budgets still apply), so it is the owners' decision.
+nightly_explain:
+  priorities: []
+  hour: 2                    # local time
+  max_per_night: 20
+  lookback_hours: 48

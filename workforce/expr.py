@@ -5,6 +5,7 @@ calls, subscripts or comprehensions, so tenant config and model input can never 
 import ast
 import math
 import operator
+from functools import lru_cache
 
 _BIN = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
         ast.Mod: operator.mod, ast.Pow: operator.pow, ast.FloorDiv: operator.floordiv}
@@ -18,7 +19,8 @@ class ExprError(ValueError):
     pass
 
 
-def parse(expr: str) -> ast.Expression:
+@lru_cache(maxsize=1024)
+def parse(expr: str) -> ast.Expression:  # the result is only read, so one parsed tree serves every row
     if not isinstance(expr, str) or not expr.strip():
         raise ExprError("empty expression")
     if len(expr) > MAX_LEN:

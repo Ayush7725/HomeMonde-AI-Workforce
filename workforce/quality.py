@@ -16,14 +16,15 @@ import yaml
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import ai_settings, data, db, events, expr, notify, providers, rules, runtime, tenancy, work
+from . import ai_settings, data, db, evals, events, expr, notify, providers, rules, runtime, tenancy, work
 from .db import utcnow
 from .settings import get_settings
 from .metrics import MetricEngine
-from .models import ActionRecord, Evidence, EvalResult, FindingReview, LlmUsage, Record, SourceState, Tenant, User, WorkItem
+from .models import ActionRecord, Evidence, EvalCandidate, EvalResult, EvalRun, FindingReview, LlmUsage, Record, SourceState, Tenant, User, WorkItem
 from .tenancy import ModelRoute, TenantConfig
 
-VERDICTS = ("CORRECT", "PARTLY", "WRONG")
+VERDICTS = ("CORRECT", "PARTLY", "WRONG", "NOT_USEFUL")  # NOT_USEFUL: not a mistake, but the alert was not worth raising
+DOWN = ("WRONG", "NOT_USEFUL")
 
 
 class ReviewError(Exception):
@@ -34,7 +35,7 @@ class ReviewError(Exception):
 
 def review(db_: Session, cfg: TenantConfig, work_id: str, user: User, verdict: str, note: str = "") -> FindingReview:
     if verdict not in VERDICTS:
-        raise ReviewError("verdict must be CORRECT, PARTLY or WRONG")
+        raise ReviewError("verdict must be CORRECT, PARTLY, WRONG or NOT_USEFUL")
     item = db_.get(WorkItem, (cfg.id, work_id))
     if item is None or item.parent_id or not item.finding:
         raise ReviewError("only findings can be reviewed")
@@ -44,17 +45,44 @@ def review(db_: Session, cfg: TenantConfig, work_id: str, user: User, verdict: s
         row = FindingReview(tenant_id=cfg.id, work_id=work_id, employee=item.employee, source="human")
         db_.add(row)
     row.verdict, row.note, row.reviewer, row.created_at = verdict, note.strip()[:1000], user.id, utcnow()
-    events.emit(db_, cfg.id, "FINDING_REVIEWED", f"{user.name} marked {work_id} {verdict.lower()}" + (f" · {row.note}" if row.note else ""),
+    events.emit(db_, cfg.id, "FINDING_REVIEWED", f"{user.name} marked {work_id} {verdict.lower().replace('_', ' ')}" + (f" · {row.note}" if row.note else ""),
                 actor=f"user:{user.id}", work_id=work_id, emp=item.employee, verdict=verdict)
     if verdict == "WRONG":
         _ask_for_test(db_, cfg, item)
+    else:
+        _withdraw_candidate(db_, cfg, work_id)
     return row
+
+
+def _queue_candidate(db_: Session, cfg: TenantConfig, item: WorkItem) -> None:
+    """Keep the test draft for a person to finish. A review changed later updates it, and a dismissed one stays dismissed."""
+    if not item.finding or item.parent_id:
+        return
+    review_ = db_.execute(select(FindingReview).where(FindingReview.tenant_id == cfg.id, FindingReview.work_id == item.id)
+                          .order_by(FindingReview.source.desc())).scalars().first()  # a person's review first
+    row = db_.execute(select(EvalCandidate).where(EvalCandidate.tenant_id == cfg.id, EvalCandidate.work_id == item.id)).scalar_one_or_none()
+    draft = draft_scenario(db_, cfg, item.id)
+    if row is None:
+        row = EvalCandidate(tenant_id=cfg.id, work_id=item.id, scenario_id=scenario_id(item.id), employee=item.employee)
+        db_.add(row)
+    elif row.status == "WITHDRAWN":
+        row.status = "PENDING"
+    row.source, row.note, row.draft = review_.source if review_ else "human", review_.note if review_ else "", draft
+    db_.flush()
+
+
+def _withdraw_candidate(db_: Session, cfg: TenantConfig, work_id: str) -> None:
+    """The person changed their mind: it was not wrong after all, so no test is needed unless they change it back."""
+    row = db_.execute(select(EvalCandidate).where(EvalCandidate.tenant_id == cfg.id, EvalCandidate.work_id == work_id)).scalar_one_or_none()
+    if row is not None and row.status == "PENDING":
+        row.status = "WITHDRAWN"
 
 
 def _ask_for_test(db_: Session, cfg: TenantConfig, item: WorkItem) -> None:
     """A wrong answer becomes a quality test, so the same mistake is caught before it can happen again."""
     if scenario_id(item.id) in {sc.get("id") for sc in load_suite(cfg.id)}:
         return
+    _queue_candidate(db_, cfg, item)
     notify.send(db_, cfg, kind="quality", severity="MEDIUM", title=f"Turn {item.id} into a quality test",
                 verified=f"{item.id} was marked wrong. Download its test draft from the task, write down the right answer, "
                          f"and add it to the quality tests so this mistake is checked on every run.",
@@ -91,7 +119,7 @@ def rule_feedback(db_: Session, cfg: TenantConfig, days: int = 30) -> dict[str, 
     verdict: dict[str, str] = {}
     for r in db_.execute(select(FindingReview).where(FindingReview.tenant_id == cfg.id, FindingReview.work_id.in_(list(rule_of)))).scalars():
         if r.work_id not in verdict or r.source == "human":
-            verdict[r.work_id] = "down" if r.verdict == "WRONG" else "up"
+            verdict[r.work_id] = "down" if r.verdict in DOWN else "up"
     for a in db_.execute(select(Approval).where(Approval.tenant_id == cfg.id, Approval.work_id.in_(list(rule_of)),
                                                 Approval.status.in_(["APPROVED", "MODIFIED", "REJECTED"]))).scalars():
         verdict.setdefault(a.work_id, "down" if a.status == "REJECTED" else "up")
@@ -139,7 +167,7 @@ def accuracy(db_: Session, tenant_id: str, days: int = 90) -> dict[str, dict]:
     since = utcnow() - timedelta(days=days)
     best: dict[str, FindingReview] = {}
     for r in db_.execute(select(FindingReview).where(FindingReview.tenant_id == tenant_id, FindingReview.created_at >= since)).scalars():
-        if r.work_id not in best or r.source == "human":
+        if r.verdict != "NOT_USEFUL" and (r.work_id not in best or r.source == "human"):  # usefulness is not accuracy
             best[r.work_id] = r
     out: dict[str, dict] = {}
     for r in best.values():
@@ -187,7 +215,122 @@ def check_outcomes(db_: Session, cfg: TenantConfig) -> int:
             if verdict == "WRONG":
                 _ask_for_test(db_, cfg, item)
             done += 1
-    return done
+    return done + track_decisions(db_, cfg)
+
+
+# ---------------------------------------------------------------- did the decision fix it?
+
+DECISION_FINAL = ("WORKED", "DID_NOT_WORK", "UNKNOWN")
+DECISION_BATCH = 200
+
+
+def _acted_at(db_: Session, cfg: TenantConfig, ap) -> tuple[object, str]:
+    """When the approved decision took effect, or (None, why not) if it has not. A person carries out a level 3 action
+    themselves, so for those the decision is the moment. A failed action cannot have fixed anything."""
+    action = cfg.actions.get(ap.action)
+    if action is not None and action.level == 3:
+        return ap.decided_at, ""
+    rec = db_.execute(select(ActionRecord).where(ActionRecord.tenant_id == cfg.id, ActionRecord.approval_id == ap.id)).scalar_one_or_none()
+    if rec is None or rec.status not in ("EXECUTED", "VERIFIED"):
+        return None, "the approved action has not run" + (f" ({rec.status.lower()})" if rec else "")
+    return rec.created_at, ""
+
+
+def _data_since(db_: Session, cfg: TenantConfig, rule, since) -> bool:
+    """Every dataset the rule reads is current and was read after the action: older figures cannot show its effect."""
+    for name in rules.rule_datasets(cfg, rule):
+        if data.freshness(db_, cfg, name)[0] != "CURRENT":
+            return False
+        state = db_.get(SourceState, (cfg.id, cfg.datasets[name].source))
+        if state is None or state.last_success is None or state.last_success < since:
+            return False
+    return True
+
+
+def _alert_now(db_: Session, cfg: TenantConfig, rule, item: WorkItem, acted_at) -> tuple[str, str]:
+    """Is the alert behind this decision still true? ("cleared" | "firing" | "unknown", in plain words)."""
+    if item.outcome == "CONDITION_CLEARED" and item.completed_at and item.completed_at >= acted_at:
+        return "cleared", "the alert closed by itself after the action"
+    if rule.kind == "threshold":
+        # An alert acted on is closed, so the rules never revisit it: the rule's own condition is asked again here.
+        if not _data_since(db_, cfg, rule, acted_at):
+            return "unknown", "no current data read since the action"
+        engine = MetricEngine(db_, cfg)
+        results = []
+        for group in work.item_groups(item.context or {}) or [None]:
+            env = {m: engine.for_group(m, rule.for_each, group, exact=True) for m in expr.names(rule.when)}
+            results.append(expr.evaluate(rule.when, env))
+        if any(r is True for r in results):
+            return "firing", "the alert's condition still holds"
+        if all(r is False for r in results):
+            return "cleared", "the alert's condition no longer holds on data read after the action"
+        return "unknown", "the figures needed to judge the alert are missing"
+    # Other kinds of rule (conflicts, invoice checks, duplicates) only speak by raising the alert again.
+    groups = {str(g) for g in work.item_groups(item.context or {})}
+    later = db_.execute(select(WorkItem).where(WorkItem.tenant_id == cfg.id, WorkItem.rule_id == rule.id, WorkItem.parent_id.is_(None),
+                                               WorkItem.created_at > acted_at).order_by(WorkItem.created_at)).scalars().all()
+    later = [w for w in later if not groups or groups & {str(g) for g in work.item_groups(w.context or {})}]
+    if any(w.outcome == "CONDITION_CLEARED" for w in later) and all(w.status in work.TERMINAL for w in later):
+        return "cleared", "the alert was raised again after the action, then closed by itself"
+    if later:
+        return "firing", "the alert was raised again after the action"
+    return "unknown", "this kind of alert cannot be re-checked until the rule raises it again"
+
+
+def _judge_decision(db_: Session, cfg: TenantConfig, ap, item: WorkItem | None, window: timedelta, now) -> tuple[str, str]:
+    rule = next((r for r in cfg.rules if r.id == item.rule_id), None) if item is not None and item.rule_id else None
+    if rule is None:
+        return "UNKNOWN", "no alert behind this decision, so there is nothing to re-check"
+    acted_at, why_not = _acted_at(db_, cfg, ap)
+    if acted_at is None:
+        if now - ap.decided_at < window:
+            return "NOT_YET", why_not
+        return "UNKNOWN", why_not
+    state, basis = _alert_now(db_, cfg, rule, item, acted_at)
+    if state == "cleared":
+        return "WORKED", basis
+    if now - acted_at < window:
+        return "NOT_YET", basis
+    if state == "firing":
+        return "DID_NOT_WORK", f"{basis} {window.days} days after the action"
+    # Past the window with nothing to go on: wait one more window for data, then say so rather than guess.
+    return ("NOT_YET", basis) if now - acted_at < 2 * window else ("UNKNOWN", basis)
+
+
+def track_decisions(db_: Session, cfg: TenantConfig) -> int:
+    """Give each approved decision an outcome: WORKED when the alert behind it cleared after the action, DID_NOT_WORK
+    when it is still there once outcomes.window_days have passed, NOT_YET until then, and UNKNOWN when it cannot be
+    checked. WORKED means the alert cleared afterwards; it cannot prove that the action is why."""
+    from .models import Approval, ClickupTask, DecisionOutcome
+    now, window = utcnow(), timedelta(days=cfg.outcomes.window_days)
+    settled = select(DecisionOutcome.approval_id).where(DecisionOutcome.tenant_id == cfg.id, DecisionOutcome.status.in_(DECISION_FINAL))
+    waiting = select(DecisionOutcome.approval_id).where(DecisionOutcome.tenant_id == cfg.id, DecisionOutcome.status == "NOT_YET")
+    # Only what was decided recently starts being tracked, so turning this on does not judge the whole archive at once.
+    approvals = db_.execute(select(Approval).where(
+        Approval.tenant_id == cfg.id, Approval.status.in_(["APPROVED", "MODIFIED"]), Approval.id.notin_(settled),
+        (Approval.decided_at >= now - 2 * window) | Approval.id.in_(waiting)).order_by(Approval.decided_at).limit(DECISION_BATCH)).scalars().all()
+    changed = 0
+    for ap in approvals:
+        item = db_.get(WorkItem, (cfg.id, ap.work_id))
+        status, basis = _judge_decision(db_, cfg, ap, item, window, now)
+        row = db_.get(DecisionOutcome, (cfg.id, ap.id))
+        if row is None:
+            row = DecisionOutcome(tenant_id=cfg.id, approval_id=ap.id, work_id=ap.work_id, status="NOT_YET", basis="", clickup_status="")
+            db_.add(row)
+        task = db_.execute(select(ClickupTask).where(ClickupTask.tenant_id == cfg.id, ClickupTask.approval_id == ap.id)
+                           .order_by(ClickupTask.id.desc()).limit(1)).scalar_one_or_none()
+        if task is not None:
+            row.clickup_status, row.clickup_closed_at = task.status, task.closed_at
+        row.checked_at, row.basis = now, basis
+        if status != row.status:
+            row.status = status
+        if status in DECISION_FINAL:
+            row.settled_at = now
+            people = f" ClickUp task is {task.status}." if task is not None and task.status else ""
+            events.emit(db_, cfg.id, "DECISION_OUTCOME", f"Decision {ap.id}: {status.replace('_', ' ').lower()} · {basis}.{people}",
+                        work_id=ap.work_id, emp=ap.employee, approval=ap.id, outcome=status, clickup_status=task.status if task else None)
+            changed += 1
+    return changed
 
 
 # ---------------------------------------------------------------- scenario suite
@@ -197,12 +340,21 @@ def suite_path(slug: str) -> Path:
 
 
 def load_suite(slug: str) -> list[dict]:
-    p = suite_path(slug)
-    if not p.exists():
-        return []
-    scenarios = yaml.safe_load(p.read_text()) or []
-    if not isinstance(scenarios, list):
-        raise ValueError(f"{p}: expected a list of scenarios")
+    """evals.yaml, then every file in the evals/ folder next to it, so a new batch of real cases can be its own file."""
+    main = suite_path(slug)
+    scenarios, seen = [], set()
+    for p in [main, *sorted(main.parent.glob("evals/*.yaml"))]:
+        if not p.exists():
+            continue
+        found = yaml.safe_load(p.read_text()) or []
+        if not isinstance(found, list):
+            raise ValueError(f"{p}: expected a list of scenarios")
+        for sc in found:
+            evals.validate_scenario(sc, str(p))
+            if sc["id"] in seen:
+                raise ValueError(f"{p}: scenario {sc['id']} is defined twice")
+            seen.add(sc["id"])
+            scenarios.append(sc)
     return scenarios
 
 
@@ -219,6 +371,25 @@ def needs_test(db_: Session, cfg: TenantConfig) -> list[dict]:
     have = {sc.get("id") for sc in load_suite(cfg.id)}
     return [{"work_id": r.work_id, "employee": r.employee, "note": r.note, "source": r.source}
             for r in best.values() if r.verdict == "WRONG" and scenario_id(r.work_id) not in have]
+
+
+def candidates(db_: Session, cfg: TenantConfig, status: str = "PENDING") -> list[EvalCandidate]:
+    """The golden-set queue. A draft that has reached the test files is marked added."""
+    have = {sc.get("id") for sc in load_suite(cfg.id)}
+    rows = db_.execute(select(EvalCandidate).where(EvalCandidate.tenant_id == cfg.id).order_by(EvalCandidate.created_at, EvalCandidate.id)).scalars().all()
+    for r in rows:
+        if r.status == "PENDING" and r.scenario_id in have:
+            r.status = "ADDED"
+    return [r for r in rows if r.status == status]
+
+
+def dismiss_candidate(db_: Session, cfg: TenantConfig, candidate_id: int, user: User) -> None:
+    row = db_.get(EvalCandidate, candidate_id)
+    if row is None or row.tenant_id != cfg.id:
+        raise ReviewError("no such candidate")
+    row.status = "DISMISSED"
+    events.emit(db_, cfg.id, "EVAL_CANDIDATE_DISMISSED", f"{user.name} decided {row.work_id} does not need a quality test",
+                actor=f"user:{user.id}", work_id=row.work_id)
 
 
 def _anon(value) -> str:
@@ -252,17 +423,22 @@ def draft_scenario(db_: Session, cfg: TenantConfig, work_id: str) -> str:
     expect: dict = {}
     if item.origin in ("rule", "check"):
         expect["work"] = [{"type": item.type, "group": g} for g in work.item_groups(item.context)]
-    expect["findings"] = {item.type: {"outcome": ["WRITE_THE_RIGHT_ANSWER"]}}
+    expect["findings"] = {item.type: {"outcome": [evals.PLACEHOLDER]}}
     review_ = db_.execute(select(FindingReview).where(FindingReview.tenant_id == cfg.id, FindingReview.work_id == work_id)
                           .order_by(FindingReview.source)).scalars().first()
     sc = {"id": scenario_id(work_id), "description": f"{item.title} — marked wrong" + (f": {review_.note}" if review_ and review_.note else ""),
-          "datasets": datasets, "expect": expect}
+          "datasets": datasets, "expect": expect,
+          "reference": {"explanation": evals.PLACEHOLDER, "root_cause": evals.PLACEHOLDER, "action": evals.PLACEHOLDER,
+                        "must_mention": [], "must_not_say": []}}
     if item.origin == "question":
         sc["question"] = item.context.get("question") or item.subject
     head = [f"# Quality-test draft from {work_id} ({item.created_at:%Y-%m-%d}). Dates are relative to the day it ran.",
             "# Before adding it to evals.yaml: replace WRITE_THE_RIGHT_ANSWER with the outcome that was right",
             "# (FINDING, NO_ISSUE, DATA_CONFLICT, DATA_STALE, ...) and add any quality/recommendation/mentions checks.",
-            "# Personal fields are replaced with anon-... placeholders."]
+            "# Write the reference too: what really happened, why, and what should be done, in your own words. must_mention",
+            "# lists codes and figures a good answer has to contain; must_not_say lists the mistake it made.",
+            "# Personal fields are replaced with anon-... placeholders.",
+            f"# The AI said: {' '.join(str(item.finding.get('headline', '')).split())}"]
     if truncated:
         head.append(f"# Some evidence used more rows than were kept for drill-down ({', '.join(sorted(set(truncated)))}); check totals.")
     return "\n".join(head) + "\n" + yaml.safe_dump([sc], sort_keys=False, allow_unicode=True, width=140)
@@ -332,13 +508,13 @@ def _expand(ds, rows: list[dict], today: date) -> list[dict]:
                 else:
                     v = data._convert(spec.model_copy(update={"format": None}), v)
                 rec[name] = v
-            if len(spans) > 1:  # one row per day: keep keys unique
+            if len(spans) > 1 and ds.date_field not in ds.key:  # one row per day: keep keys unique
                 rec.update({k: f"{rec[k]}-{d}" for k in ds.key if k != ds.date_field and isinstance(rec[k], str)})
             out.append(rec)
     return out
 
 
-def _load(db_: Session, cfg: TenantConfig, datasets: dict) -> None:
+def _load(db_: Session, cfg: TenantConfig, datasets: dict, sources: dict | None = None) -> None:
     today = data.today(cfg)
     now = utcnow()
     for name, rows in (datasets or {}).items():
@@ -351,6 +527,14 @@ def _load(db_: Session, cfg: TenantConfig, datasets: dict) -> None:
     for sid in cfg.sources:
         db_.add(SourceState(tenant_id=cfg.id, source_id=sid, status="OK", last_attempt=now, last_success=now, error="",
                             rows=0, rejected=0, consecutive_failures=0))
+    db_.flush()
+    for sid, state in (sources or {}).items():  # scenarios about old or failed data: {status: FAILED, hours_ago: 30}
+        st = db_.get(SourceState, (cfg.id, sid))
+        if st is None:
+            raise ValueError(f"scenario names unknown source {sid}")
+        st.status = state.get("status", st.status)
+        st.last_success = now - timedelta(hours=state.get("hours_ago", 0))
+        st.failed_datasets = state.get("failed_datasets", st.failed_datasets)
 
 
 def _run_all(cfg: TenantConfig) -> None:
@@ -396,8 +580,8 @@ def _finding_checks(exp: dict, item: WorkItem | None, tools_used: set[str]) -> l
     return out
 
 
-def _run_scenario(cfg: TenantConfig, sc: dict) -> tuple[list[dict], str, tuple]:
-    """One run of one scenario in its own throwaway database: (checks, employee, (input, output, cost))."""
+def _run_scenario(cfg: TenantConfig, sc: dict) -> tuple:
+    """One run of one scenario in its own throwaway database: (checks, employee, (input, output, cost), scores)."""
     with tempfile.TemporaryDirectory() as tmp:
         db.configure(f"sqlite:///{Path(tmp) / 'eval.db'}")
         try:
@@ -405,7 +589,7 @@ def _run_scenario(cfg: TenantConfig, sc: dict) -> tuple[list[dict], str, tuple]:
             with db.session() as s:
                 s.add(Tenant(id=cfg.id, name=cfg.name))
                 s.flush()
-                _load(s, cfg, sc.get("datasets"))
+                _load(s, cfg, sc.get("datasets"), sc.get("sources"))
             with db.session() as s:
                 rules.evaluate(s, cfg)
             if sc.get("question"):
@@ -417,8 +601,6 @@ def _run_scenario(cfg: TenantConfig, sc: dict) -> tuple[list[dict], str, tuple]:
                 items = s.execute(select(WorkItem).where(WorkItem.parent_id.is_(None))).scalars().all()
                 tools_used = {wid: set(s.execute(select(Evidence.name).where(Evidence.work_id == wid, Evidence.kind == "tool")).scalars())
                               for wid in [i.id for i in items]}
-                usage = s.execute(select(func.coalesce(func.sum(LlmUsage.input_tokens + LlmUsage.cache_read_tokens), 0),
-                                         func.coalesce(func.sum(LlmUsage.output_tokens), 0), func.sum(LlmUsage.cost_usd))).one()
                 exp = sc.get("expect", {})
                 checks = []
                 rule_items = [i for i in items if i.origin in ("rule", "check")]
@@ -430,14 +612,26 @@ def _run_scenario(cfg: TenantConfig, sc: dict) -> tuple[list[dict], str, tuple]:
                     it = next((i for i in items if i.type == wtype), None)
                     checks += [{**c, "check": f"{wtype}: {c['check']}"} for c in _finding_checks(fexp, it, tools_used.get(it.id, set()) if it else set())]
                 employee = next((i.employee for i in rule_items), None) or (cfg.question_employee() if sc.get("question") else "unknown")
-                return checks, employee, (int(usage[0]), int(usage[1]), usage[2])
+                scores = evals.score(s, cfg.id, sc, items, checks)
+                s.flush()
+                total = lambda *where: s.execute(select(func.coalesce(func.sum(LlmUsage.input_tokens + LlmUsage.cache_read_tokens), 0),  # noqa: E731
+                                                        func.coalesce(func.sum(LlmUsage.output_tokens), 0), func.sum(LlmUsage.cost_usd)).where(*where)).one()
+                usage = total(LlmUsage.task != evals.JUDGE_TASK)
+                graded = total(LlmUsage.task == evals.JUDGE_TASK)
+                scores.update(judge_cost_usd=graded[2] or 0, judge_tokens=int(graded[0]) + int(graded[1]))
+                used = s.execute(select(LlmUsage.prompt_version, LlmUsage.tier).where(LlmUsage.task != evals.JUDGE_TASK)).all()
+                scores.update(prompts=sorted({p for p, _ in used if p}), tiers=sorted({t for _, t in used if t}))
+                return checks, employee, (int(usage[0]), int(usage[1]), usage[2]), scores
         finally:
             db.engine().dispose()
 
 
-def run_suite(slug: str, strong: ModelRoute | None = None, cheap: ModelRoute | None = None,
-              only: list[str] | None = None) -> tuple[str, list[EvalResult]]:
-    """Run the scenario suite for a tenant. Real model calls are made (and billed) when credentials are set."""
+def run_suite(slug: str, strong: ModelRoute | None = None, cheap: ModelRoute | None = None, only: list[str] | None = None,
+              judge: ModelRoute | None = None, use_judge: bool = True) -> tuple[str, list[EvalResult]]:
+    """Run the scenario suite for a tenant. Real model calls are made (and billed) when credentials are set.
+    Every alert is explained whatever its priority: the suite measures explanations, so ai.auto_explain does not apply.
+    The judge stays on the company's strong model when --strong names a candidate, so a new model is graded by the same
+    yardstick as the old one; `judge` picks another."""
     base = tenancy.get(slug)
     with db.session() as s:  # the owners' current model choices and keys, carried into the throwaway databases
         base = ai_settings.effective(s, base)
@@ -445,7 +639,9 @@ def run_suite(slug: str, strong: ModelRoute | None = None, cheap: ModelRoute | N
     for r in (strong, cheap):
         if r and r.provider not in providers.BUILTIN and r.provider not in base.ai.providers:
             raise ValueError(f"unknown provider {r.provider}")
-    cfg = base.model_copy(update={"ai": base.ai.model_copy(update={k: v for k, v in (("strong", strong), ("cheap", cheap)) if v})})
+    grader = base.model_copy(update={"ai": base.ai.model_copy(update={"strong": judge or base.ai.strong})}) if use_judge else None
+    chosen_ai = {k: v for k, v in (("strong", strong), ("cheap", cheap)) if v}
+    cfg = base.model_copy(update={"ai": base.ai.model_copy(update={**chosen_ai, "auto_explain": ["CRITICAL", "HIGH", "MEDIUM", "LOW"]})})
     for tier, chosen in (("strong", strong), ("cheap", cheap)):
         if chosen:  # a model named for this run wins over the panel choice
             snapshot[0].pop(tier, None)
@@ -453,12 +649,15 @@ def run_suite(slug: str, strong: ModelRoute | None = None, cheap: ModelRoute | N
     label = lambda r: f"{r.provider}:{r.model}"  # noqa: E731
     main_url = get_settings().database_url
     results = []
-    with ai_settings.preset(cfg.id, snapshot):
+    with ai_settings.preset(cfg.id, snapshot), evals.judging(grader):
         _run_scenarios(cfg, slug, only, run_id, label, main_url, results)
     with db.session() as s:
         for r in results:
             s.add(r)
         if results:
+            judge_model = label(grader.ai.strong) if grader else None
+            s.add(EvalRun(tenant_id=cfg.id, run_id=run_id, strong_model=label(cfg.ai.strong), cheap_model=label(cfg.ai.cheap), judge_model=judge_model,
+                          summary=evals.summarize(results, run_id, cfg.id, judge_model)))
             events.emit(s, cfg.id, "EVAL_RUN", f"AI-quality run {run_id}: {sum(r.status == 'PASSED' for r in results)} of {len(results)} "
                         f"scenarios passed on {label(cfg.ai.strong)} / {label(cfg.ai.cheap)}", run_id=run_id)
     return run_id, results
@@ -476,15 +675,19 @@ def _run_scenarios(cfg, slug, only, run_id, label, main_url, results) -> None:
                     break  # the AI did not run: repeating proves nothing
             runs = len(outcomes)
             checks = [c if runs == 1 else {**c, "check": f"run {i} of {runs}: {c['check']}"}
-                      for i, (cs, _, _) in enumerate(outcomes, 1) for c in cs]
+                      for i, o in enumerate(outcomes, 1) for c in o[0]]
             employee = outcomes[0][1]
-            usage = [sum(u[0] for _, _, u in outcomes), sum(u[1] for _, _, u in outcomes),
-                     None if any(u[2] is None for _, _, u in outcomes) else sum(u[2] for _, _, u in outcomes)]
+            use = [o[2] for o in outcomes]
+            usage = [sum(u[0] for u in use), sum(u[1] for u in use), None if any(u[2] is None for u in use) else sum(u[2] for u in use)]
             status = "FAILED" if any(c["result"] == "fail" for c in checks) else ("SKIPPED" if any(c["result"] == "skipped" for c in checks) else "PASSED")
+            parts = [o[3] for o in outcomes if len(o) > 3]
+            scores = evals.combine(parts)
             results.append(EvalResult(tenant_id=cfg.id, run_id=run_id, scenario=sc["id"], employee=employee, status=status, checks=checks,
                                       strong_model=label(cfg.ai.strong), cheap_model=label(cfg.ai.cheap),
                                       input_tokens=int(usage[0]), output_tokens=int(usage[1]),
-                                      cost_usd=round(usage[2], 6) if usage[2] is not None else None))
+                                      cost_usd=round(usage[2], 6) if usage[2] is not None else None,
+                                      prompt_version=",".join(sorted({p for x in parts for p in x.get("prompts", [])}))[:200] or None,
+                                      tier=",".join(sorted({t for x in parts for t in x.get("tiers", [])}))[:60] or None, scores=scores))
     finally:
         db.engine().dispose()
         db.configure(main_url)

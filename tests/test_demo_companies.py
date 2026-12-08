@@ -52,7 +52,7 @@ def _items(tenant):
     from workforce.models import WorkItem
     with db.session() as s:
         return [(w.type, str(w.context.get("group")), w.id) for w in
-                s.execute(select(WorkItem).where(WorkItem.tenant_id == tenant)).scalars()]
+                s.execute(select(WorkItem).where(WorkItem.tenant_id == tenant, WorkItem.type != "DATA_ISSUE")).scalars()]
 
 
 @pytest.mark.parametrize("tenant", COMPANIES)
@@ -74,6 +74,17 @@ def test_sources_sync_bad_rows_are_skipped_and_broken_feeds_fail_visibly(demo, t
         assert rejected and all("skipped" in e.msg for e in rejected)  # a few bad rows never sink a whole batch
         if failing:
             assert s.execute(select(Event).where(Event.tenant_id == tenant, Event.type == "DATA_SOURCE_FAILURE")).first()
+
+
+@pytest.mark.parametrize("tenant", COMPANIES)
+def test_bad_rows_are_quarantined_with_a_reason_and_owned(demo, tenant):
+    from workforce import db
+    from workforce.models import QuarantineRow, WorkItem
+    with db.session() as s:
+        rows = s.execute(select(QuarantineRow).where(QuarantineRow.tenant_id == tenant)).scalars().all()
+        assert rows and all(r.reason and r.payload and r.status == "OPEN" for r in rows)
+        issues = s.execute(select(WorkItem).where(WorkItem.tenant_id == tenant, WorkItem.type == "DATA_ISSUE")).scalars().all()
+        assert any("Rows set aside" in i.title for i in issues)
 
 
 def test_different_formats_normalise_to_the_same_shapes(demo):
@@ -105,7 +116,8 @@ def test_every_company_investigates_its_work_without_ai(demo):
             with db.session() as s:
                 runtime.run(s, cfg, s.get(WorkItem, (tenant, wid)))
         with db.session() as s:
-            items = s.execute(select(WorkItem).where(WorkItem.tenant_id == tenant)).scalars().all()
+            # a data problem waits for the person who owns the feed; it is not investigated
+            items = s.execute(select(WorkItem).where(WorkItem.tenant_id == tenant, WorkItem.type != "DATA_ISSUE")).scalars().all()
             assert items and all(i.finding["statements"] for i in items), tenant
         for i in items:  # urgent items whose sources disagree wait for a person; everything else closes
             weak_urgent = i.priority in ("CRITICAL", "HIGH") and i.finding["evidence_quality"] == "DATA_CONFLICT"

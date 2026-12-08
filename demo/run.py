@@ -101,9 +101,9 @@ def main():
     print("\nPress Ctrl+C to stop.\n")
     signal.signal(signal.SIGTERM, _stop)  # stopping the launcher stops the server and worker too
     threading.Thread(target=_keep_exports_fresh, daemon=True).start()
-    # Start API server first, give it a moment to initialize DB before worker starts
+    # Start API server first, give it time to initialize DB before worker starts
     api_proc = subprocess.Popen([sys.executable, "-m", "workforce.cli", "serve", "--host", a.host, "--port", str(a.port)], env=env, cwd=ROOT)
-    time.sleep(2)  # let API server complete lifespan (register_all) before worker touches DB
+    time.sleep(5)  # let API server complete lifespan (register_all) before worker touches DB
     worker_proc = subprocess.Popen([sys.executable, "-m", "workforce.cli", "worker"], env=env, cwd=ROOT)
     procs = [api_proc, worker_proc]
     try:

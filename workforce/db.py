@@ -1,9 +1,11 @@
 import contextvars
 import hashlib
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from sqlalchemy import create_engine, event, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from .settings import get_settings
@@ -125,15 +127,26 @@ def engine():
 def session() -> Session:
     if _Session is None:
         configure()
-    s = _Session()
-    try:
-        yield s
-        s.commit()
-    except BaseException:
-        s.rollback()
-        raise
-    finally:
-        s.close()
+    # Retry on transient SQLite "database is locked" errors (common in demo with concurrent API + worker)
+    for attempt in range(30):  # up to 30 seconds
+        s = _Session()
+        try:
+            yield s
+            s.commit()
+            break
+        except OperationalError as e:
+            s.rollback()
+            if "database is locked" in str(e).lower() and attempt < 29:
+                s.close()
+                time.sleep(1)
+                continue
+            raise
+        except BaseException:
+            s.rollback()
+            raise
+        finally:
+            if s.is_active:
+                s.close()
 
 
 def is_postgres() -> bool:

@@ -1,6 +1,6 @@
 # Demo image: the platform plus the four demo companies and their dummy-data generator.
 # Not for a real company (use Dockerfile with your own tenant pack). See docker-compose.demo.yml.
-# Cache bust: 2026-12-08-2
+# Cache bust: 2026-12-08-3
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1

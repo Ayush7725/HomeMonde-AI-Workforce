@@ -103,7 +103,18 @@ def main():
     threading.Thread(target=_keep_exports_fresh, daemon=True).start()
     # Start API server first, give it time to initialize DB before worker starts
     api_proc = subprocess.Popen([sys.executable, "-m", "workforce.cli", "serve", "--host", a.host, "--port", str(a.port)], env=env, cwd=ROOT)
-    time.sleep(5)  # let API server complete lifespan (register_all) before worker touches DB
+    time.sleep(10)  # let API server complete lifespan (register_all) before worker touches DB
+    # Verify API server is up
+    import urllib.request
+    for _ in range(30):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{a.port}/api/health", timeout=2)
+            print("API server health check passed", flush=True)
+            break
+        except Exception:
+            time.sleep(1)
+    else:
+        print("WARNING: API server health check did not pass in time", flush=True)
     worker_proc = subprocess.Popen([sys.executable, "-m", "workforce.cli", "worker"], env=env, cwd=ROOT)
     procs = [api_proc, worker_proc]
     try:

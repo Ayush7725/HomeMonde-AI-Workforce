@@ -42,7 +42,8 @@ def _release_tenant_locks(session):
 
 def _make_engine(url: str):
     if url.startswith("sqlite"):
-        eng = create_engine(url, connect_args={"check_same_thread": False, "timeout": 30})
+        # Increase timeout to 60s and enable busy handler for better multi-process handling
+        eng = create_engine(url, connect_args={"check_same_thread": False, "timeout": 60})
 
         @event.listens_for(eng, "connect")
         def _pragmas(conn, _):
@@ -50,6 +51,7 @@ def _make_engine(url: str):
             cur = conn.cursor()
             cur.execute("PRAGMA journal_mode=WAL")
             cur.execute("PRAGMA foreign_keys=ON")
+            cur.execute("PRAGMA busy_timeout=60000")  # 60 second busy timeout
             cur.close()
 
         @event.listens_for(eng, "begin")
